@@ -5881,8 +5881,19 @@
     leverDefs: leverDefs, threeWay: THREE_WAY
   });
 
+  // The TIN PROPHET lockup in the top bar goes back to the start for whoever is signed in: the
+  // console's Sessions page for the facilitator, the phone's own screen for a phone, the projector
+  // page for a projector, and the live screen (or the code box, signed out) for everyone else.
+  var topHome = document.getElementById("topHome");
+  function homeHash(parsed) {
+    if (parsed.path === "projector" || parsed.params.projector) return "#projector";
+    if (parsed.path === "p" || parsed.path.indexOf("p/") === 0) return "#p";
+    if (auth.token() && auth.role() === "facilitator") return "#console";
+    return "#";
+  }
   function route() {
     var parsed = parseHash(location.hash);
+    if (topHome) topHome.setAttribute("href", homeHash(parsed));
     // WP5b: a projector link (#projector=<key>): the key goes into this tab's sessionStorage and out of
     // the address bar at once; "#projector" (a reload) reads it from there. Nothing else is signed in.
     if (parsed.params.projector) {

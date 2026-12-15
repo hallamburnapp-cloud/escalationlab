@@ -595,6 +595,11 @@ tr.run-row th { text-align: left; font-family: var(--font-mono); font-size: 0.7r
 .el-link { display: flex; align-items: center; color: #8E9294; padding: 4px 12px 4px 0; border-right: 1px solid #3A3E40; text-decoration: none; }
 .el-link:hover, .el-link:focus-visible { color: #D9D4C7; }
 .el-link .el-lockup { display: block; height: 22px; width: 120px; }
+/* The TIN PROPHET lockup is a link back to the start for whoever is signed in: the console's Sessions
+   page, a phone's own screen, a team's or observer's live screen, or the code box when signed out. */
+.tp-home { display: block; border-radius: 2px; }
+.tp-home:hover .topbar-lockup { opacity: 0.85; }
+.tp-home:focus-visible { outline: 2px solid #D9D4C7; outline-offset: 3px; }
 .el-link .el-mark { display: none; width: 24px; height: 24px; }
 @media (max-width: 369px) { .el-link .el-lockup { display: none; } .el-link .el-mark { display: block; } }
 body.sealed {
