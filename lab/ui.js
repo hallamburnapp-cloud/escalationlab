@@ -102,6 +102,8 @@
 
   // A button that asks for a short confirmation inline before calling onConfirm.
   // confirmButton("Advance", "Advance to Turn 1?", fn, { class: "btn-primary" })
+  // opts.extra: a function returning a node shown with the question (for example an optional
+  // reason field); it is called each time the question opens, and its node is gone on Cancel.
   function confirmButton(label, question, onConfirm, opts) {
     opts = opts || {};
     var wrap = el("span", { class: "confirm" });
@@ -113,8 +115,8 @@
       var yes = el("button", { type: "button", class: "btn btn-primary btn-small" }, opts.yesLabel || "Confirm");
       var no = el("button", { type: "button", class: "btn btn-quiet btn-small" }, "Cancel");
       yes.addEventListener("click", function () { reset(); onConfirm(); });
-      no.addEventListener("click", reset);
-      append(wrap, [el("span", { class: "confirm-text" }, question), yes, no]);
+      no.addEventListener("click", function () { reset(); if (opts.onCancel) opts.onCancel(); });
+      append(wrap, [el("span", { class: "confirm-text" }, question), opts.extra ? opts.extra() : null, yes, no]);
       yes.focus();
     });
     wrap.appendChild(button);
@@ -151,8 +153,13 @@
   // The server sends its own clock ("now") and the timer's end time. Remaining time is
   // the difference between those two server timestamps; between polls the widget counts
   // down from that figure using elapsed local milliseconds, never the local wall clock.
-  function createTimer(node, liveNode) {
-    var state = null;        // { running, endsAt, expiry, expired, now }
+  // WP3b: the colour is the server's clockState (amber at a quarter of the side's own length
+  // left, red at a tenth), read at each poll, so every screen agrees; a paused clock reads
+  // "Clock paused" with the time it holds, and does not count down.
+  // Release review fixes (R-11): `labelNode`, the visible "Turn ends in" beside the clock, shows while the
+  // clock counts down and is hidden when it is hidden, paused ("Clock paused") or out ("Time is up").
+  function createTimer(node, liveNode, labelNode) {
+    var state = null;        // { running, paused, endsAt, expiry, expired, clockState, now }
     var remainingAtSync = 0; // seconds remaining at the last sync
     var syncedAt = 0;        // performance.now() at the last sync
     var handle = null;
@@ -166,22 +173,26 @@
     }
 
     function render() {
-      if (!state || (!state.running && !state.expired)) {
+      if (!state || (!state.running && !state.expired && !state.paused)) {
         node.textContent = "";
         node.className = "topbar-item topbar-timer mono";
         node.hidden = true;
+        if (labelNode) labelNode.hidden = true;
         return;
       }
       node.hidden = false;
       var left = remaining();
-      var expired = state.expired || left <= 0;
-      node.className = "topbar-item topbar-timer mono" + (expired ? " is-expired" : (left <= 120 ? " is-warning" : ""));
-      node.textContent = expired ? "Time is up" : mmss(left);
+      var expired = state.expired || (!state.paused && left <= 0);
+      var paused = !expired && !!state.paused;
+      if (labelNode) labelNode.hidden = expired || paused;
+      var colour = expired ? " is-expired" : (paused ? " is-paused" : (state.clockState === "red" ? " is-red" : (state.clockState === "amber" ? " is-amber" : "")));
+      node.className = "topbar-item topbar-timer mono" + colour;
+      node.textContent = expired ? "Time is up" : (paused ? "Clock paused " + mmss(left) : mmss(left));
       if (liveNode) {
-        var minute = expired ? -1 : Math.ceil(left / 60);
-        if (minute !== lastMinuteAnnounced && (expired || minute <= 5 || minute % 5 === 0)) {
+        var minute = expired ? -1 : (paused ? "paused" : Math.ceil(left / 60));
+        if (minute !== lastMinuteAnnounced && (expired || paused || minute <= 5 || minute % 5 === 0)) {
           lastMinuteAnnounced = minute;
-          liveNode.textContent = expired ? "Time is up." : (minute + (minute === 1 ? " minute" : " minutes") + " remaining.");
+          liveNode.textContent = expired ? "Time is up." : (paused ? "Clock paused." : (minute + (minute === 1 ? " minute" : " minutes") + " remaining."));
         }
       }
       listeners.forEach(function (fn) { fn(expired, left); });
@@ -206,6 +217,7 @@
     return {
       set: set,
       isExpired: function () { return !!state && (state.expired || (state.running && remaining() <= 0)); },
+      isPaused: function () { return !!state && !!state.paused && !state.expired; },
       remaining: remaining,
       onTick: function (fn) { listeners.push(fn); },
       clearListeners: function () { listeners = []; }
