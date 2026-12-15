@@ -123,9 +123,29 @@ a, button, input, select, textarea {
 .topbar-brand { color: var(--amber); font-weight: 500; }
 .topbar-item:empty { display: none; }
 .topbar-stage { color: var(--text); }
-.topbar-timer { margin-left: auto; color: var(--text); letter-spacing: 0.06em; text-transform: none; font-size: 0.85rem; }
-.topbar-timer.is-warning { color: var(--amber); }
-.topbar-timer.is-expired { color: var(--red); }
+.topbar-timer { color: var(--text); letter-spacing: 0.06em; text-transform: none; font-size: 0.85rem; }
+/* WP3b: the turn clock's colours are the server's clockState (amber at a quarter of the side's own
+   length left, red at a tenth); a paused clock is muted. */
+.topbar-timer.is-amber { color: var(--amber); }
+.topbar-timer.is-red, .topbar-timer.is-expired { color: var(--red); }
+.topbar-timer.is-paused { color: var(--text-muted); }
+/* The step clock beside it: guidance, never amber or red. "Suggested time for this step" in full on
+   a laptop, "Step" on a phone (the full words stay its accessible name). */
+.topbar-step { color: var(--text-muted); letter-spacing: 0.08em; }
+/* Release review fixes (R-11): the step guide and the turn clock sit together at the right of the bar, and
+   the turn clock carries a visible label ("Turn ends in") that never wraps away from it. */
+.topbar-clocks { margin-left: auto; display: inline-flex; flex-wrap: wrap; align-items: baseline; justify-content: flex-end; gap: 4px 16px; }
+.topbar-turnclock { display: inline-flex; align-items: baseline; gap: 10px; white-space: nowrap; }
+.topbar-turnlabel { color: var(--text); letter-spacing: 0.08em; }
+/* On a team terminal the turn clock, the only deadline, is about twice the step clock's size. */
+.terminal-page .topbar-timer { font-size: 1.7rem; font-weight: 600; line-height: 1.1; }
+.terminal-page .topbar-turnlabel { font-size: 0.85rem; }
+.topbar-step .topbar-step-short { display: none; }
+.topbar-step .topbar-step-left { color: var(--text); letter-spacing: 0.06em; text-transform: none; font-size: 0.85rem; }
+@media (max-width: 600px) {
+  .topbar-step .topbar-step-long { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; }
+  .topbar-step .topbar-step-short { display: inline; }
+}
 /* Connection banner: a live region (role=status) that is empty while the connection is fine. */
 .connection {
   background: var(--red-dim);
@@ -355,6 +375,24 @@ input[type="number"].range-number, input[type="number"].pct-input {
 .steps { display: flex; flex-wrap: wrap; gap: 4px 10px; font-family: var(--font-mono); font-size: 0.66rem; letter-spacing: 0.12em; text-transform: uppercase; color: var(--text-faint); }
 .steps .is-current { color: var(--amber); }
 .steps .is-done { color: var(--text-muted); }
+/* WP3b: the five steps of a turn (the server's), quiet: the current one marked, never a colour of
+   alarm. Shared by the team screen, the phone, the observer and the console. */
+.stepbar { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 4px 14px; font-family: var(--font-mono); font-size: 0.66rem; letter-spacing: 0.12em; text-transform: uppercase; color: var(--text-faint); }
+.stepbar li { white-space: nowrap; }
+.stepbar .stepbar-n { color: var(--text-faint); }
+.stepbar li.is-done { color: var(--text-muted); }
+.stepbar li.is-current { color: var(--heading); border-bottom: 1px solid var(--text-muted); }
+.panel-shift { margin: 0; padding: 6px 10px; border-left: 2px solid var(--teal); color: var(--text); font-size: var(--text-sm); }
+.deliberate-card { display: grid; gap: var(--space-2); }
+.deliberate-card p { margin: 0; }
+.follow { display: grid; gap: var(--space-2); }
+.follow .follow-turn { margin: 0; font-family: var(--font-mono); font-size: 0.72rem; letter-spacing: 0.12em; text-transform: uppercase; color: var(--text-muted); }
+.side-strip { display: grid; gap: 6px; margin: 4px 0 8px; }
+.strip-clocks { display: flex; flex-wrap: wrap; gap: 4px 18px; margin: 0; font-family: var(--font-mono); font-size: 0.68rem; letter-spacing: 0.1em; text-transform: uppercase; color: var(--text-muted); }
+.strip-clocks .mono { text-transform: none; color: var(--text); }
+.strip-clock.is-amber .mono { color: var(--amber); }
+.strip-clock.is-red .mono, .strip-clock.is-expired .mono { color: var(--red); }
+.strip-clock.is-paused .mono { color: var(--text-muted); }
 
 .inject { border: 1px solid var(--amber-dim); border-left: 3px solid var(--amber); background: var(--panel); padding: var(--space-3) var(--space-4); display: grid; gap: 4px; }
 .inject .inject-tag { font-family: var(--font-mono); font-size: 0.66rem; letter-spacing: 0.16em; color: var(--amber); }
@@ -377,6 +415,13 @@ details > summary::before { content: "+ "; }
 details[open] > summary::before { content: "− "; }
 details > .details-body { padding: 4px 12px 12px; display: grid; gap: var(--space-2); }
 
+/* WP2b: the recommendation and the evidence list of a panel; the reasoning's "being prepared" note */
+.panel-extra { display: grid; gap: var(--space-2); padding-top: var(--space-3); border-top: 1px solid var(--line); }
+.evidence-list { margin: 0; padding-left: 1.6em; display: grid; gap: 6px; font-size: var(--text-sm); }
+.evidence-list .evidence-kind { font-family: var(--font-mono); font-size: 0.64rem; letter-spacing: 0.12em; text-transform: uppercase; color: var(--teal); }
+.evidence-list .evidence-source { font-size: 0.8rem; }
+.reasoning-note { margin: 0; }
+
 .measures { display: grid; gap: var(--space-3); }
 .measure { display: grid; gap: 8px; padding: 10px 0; border-bottom: 1px solid var(--line); }
 .measure:last-child { border-bottom: 0; }
@@ -393,7 +438,10 @@ details > .details-body { padding: 4px 12px 12px; display: grid; gap: var(--spac
 .msg.is-assistant { background: var(--panel); border: 1px solid var(--line); }
 .msg.is-error { border: 1px solid var(--red-dim); }
 .msg p { margin: 0; }
+.one-tap-row { display: flex; flex-wrap: wrap; gap: 6px; padding: 10px 14px 0; border-top: 1px solid var(--line); }
+.one-tap-row .btn { white-space: normal; text-align: left; }
 .drawer-form { display: grid; grid-template-columns: 1fr auto; gap: 8px; padding: 10px 14px; border-top: 1px solid var(--line); align-items: end; }
+.one-tap-row + .drawer-form { border-top: 0; }
 .drawer-form textarea { min-height: 44px; }
 @media (max-width: 480px) { .drawer-form { grid-template-columns: 1fr; } }
 
@@ -426,6 +474,15 @@ details > .details-body { padding: 4px 12px 12px; display: grid; gap: var(--spac
 .code-value { font-family: var(--font-mono); font-size: 1rem; letter-spacing: 0.1em; color: var(--heading); overflow-wrap: anywhere; }
 .side-cols { display: grid; gap: var(--space-4); grid-template-columns: 1fr; }
 @media (min-width: 860px) { .side-cols { grid-template-columns: 1fr 1fr; } }
+/* The observer view of one side (observer_scope own_side): a single column. */
+.observer-one { display: grid; gap: var(--space-4); grid-template-columns: minmax(0, 1fr); max-width: 760px; }
+/* Console views held while Control edits them (lab/app.js renderView), and the settings list. */
+.hold-note { font-size: var(--text-sm); color: var(--amber); display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 0; }
+.view-card { display: grid; gap: var(--space-4); }
+.confirm .field { flex-basis: 100%; }
+.settings-list { gap: var(--space-3); }
+.setting-row { display: grid; gap: 4px; }
+.setting-value { margin: 0; overflow-wrap: anywhere; }
 .transcript { display: grid; gap: 6px; max-height: 40vh; overflow-y: auto; }
 .diff-note { font-size: var(--text-sm); color: var(--text-muted); }
 .inline-edit textarea { min-height: 72px; }
@@ -435,6 +492,33 @@ details > .details-body { padding: 4px 12px 12px; display: grid; gap: var(--spac
 .pathway-edits { display: grid; gap: 6px; }
 .pathway-edits > .label { font-weight: 600; }
 .pathway-edit { display: grid; grid-template-columns: 1fr auto; gap: 8px 12px; align-items: center; padding: 6px 0; border-top: 1px solid var(--line); }
+
+/* WP3b console: the stage list, the steps card, the side clocks, the shifts and the runs */
+.stage-list { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 4px 12px; font-family: var(--font-mono); font-size: 0.66rem; letter-spacing: 0.1em; text-transform: uppercase; color: var(--text-faint); }
+.stage-list li.is-done { color: var(--text-muted); }
+.stage-list li.is-current { color: var(--amber); }
+.step-row { display: grid; gap: 6px; padding: 8px 0; border-bottom: 1px solid var(--line); }
+.step-row:last-of-type { border-bottom: 0; }
+.step-row p { margin: 0; }
+.side-clocks li { overflow-wrap: anywhere; }
+.commit-source { margin: 0; font-size: var(--text-sm); }
+.shift-turn { display: grid; gap: 6px; padding: 6px 0; border-bottom: 1px solid var(--line); }
+.shift-turn:last-child { border-bottom: 0; }
+.shift-side p { margin: 0; overflow-wrap: anywhere; }
+tr.run-row th { text-align: left; font-family: var(--font-mono); font-size: 0.7rem; letter-spacing: 0.1em; text-transform: uppercase; color: var(--text-muted); padding-top: var(--space-3); }
+.turn-engine .details-body { gap: var(--space-3); }
+
+/* The printable code cards (#console/runs/<id>/cards): one card per team and per observer, the
+   codes large, each on its own page when printed, without the top bar and footer. */
+.code-cards { display: grid; gap: var(--space-6); }
+.code-card { border: 2px solid var(--line-strong); border-radius: var(--radius-md); padding: var(--space-5); display: grid; gap: var(--space-3); background: var(--panel); }
+.code-card p { margin: 0; }
+.code-card-team { font-size: var(--text-xl); }
+.code-card-entries { margin: 0; padding: 0; list-style: none; display: grid; gap: var(--space-4); }
+.code-card-what { font-weight: 600; color: var(--heading); }
+.code-card-code { font-size: clamp(1.5rem, 7vw, 2.8rem); letter-spacing: 0.1em; color: var(--heading); overflow-wrap: anywhere; line-height: 1.2; }
+.code-card-address { font-size: var(--text-lg); overflow-wrap: anywhere; }
+.code-card-gate { font-weight: 600; }
 
 /* ---------- debrief ---------- */
 .debrief { display: grid; gap: var(--space-6); }
@@ -489,6 +573,11 @@ details > .details-body { padding: 4px 12px 12px; display: grid; gap: var(--spac
   .print-page:first-child { break-before: auto; }
   .paper-line { border-bottom: 1px solid #999; }
   .paper-box { border-color: #111; }
+  /* WP3b: the code cards print alone, one to a page. */
+  body.cards-page .topbar, body.cards-page .site-footer { display: none !important; }
+  .code-card { border: 2px solid #111; break-inside: avoid; break-after: page; }
+  .code-card:last-child { break-after: auto; }
+  .code-card-code { font-size: 2.6rem; }
 }
 
 /* ------------------------------------------------------------------------------------------
@@ -557,3 +646,162 @@ h1[tabindex="-1"]:focus { outline: none; }   /* focus is moved to the heading fo
 .empty { display: grid; gap: var(--space-2); justify-items: start; padding: var(--space-4) 0; }
 .empty p { margin: 0; }
 
+/* WP2b console: answer flags on transcripts, the reasoning review card, the live system and the pre-flight page */
+.answer-flags { margin: 4px 0 0; font-size: var(--text-sm); color: var(--text); }
+.answer-flags.faint { color: var(--text-muted); }
+.reasoning-text dd { margin: 0 0 var(--space-2); }
+.reasoning-meta, .reasoning-check { margin: 0; }
+.live-side { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: var(--space-2) var(--space-4); padding: 8px 0; border-bottom: 1px solid var(--line); }
+.live-side:last-of-type { border-bottom: 0; }
+.live-side p { margin: 0; }
+.setting-map { border: 1px solid var(--line); border-radius: var(--radius-sm); padding: var(--space-3); display: grid; gap: var(--space-2); grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); }
+.setting-map legend { padding: 0 4px; }
+#newAdvanced .details-body { gap: var(--space-3); }
+.preflight-check .preflight-detail, .preflight-check .preflight-next { margin: 0; overflow-wrap: anywhere; }
+.preflight-check[data-level="fail"] { border-color: var(--red-dim); }
+
+/* ---------- WP4b: commit, adjudication and channels on the screens ---------- */
+/* The decision step: the ladder beside the levers (stacked on a phone), the authority line, the
+   "Only if" order and the dissent card. Every rung is the same plain choice. */
+.posture-grid { display: grid; gap: var(--space-4); grid-template-columns: 1fr; align-items: start; }
+@media (min-width: 900px) { .posture-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr); } }
+.rung-wrap { display: grid; gap: var(--space-2); min-width: 0; }
+.rung-picker .choice { align-items: baseline; }
+.rung-picker .rung-n { font-family: var(--font-mono); font-size: 0.8rem; color: var(--text-muted); min-width: 1.4ch; }
+.rung-note { margin: 0; font-size: var(--text-sm); color: var(--text-muted); }
+.rung-note.is-custom { color: var(--amber); }
+.levers-list { display: grid; gap: var(--space-3); min-width: 0; }
+.authority-line { margin: 0; }
+fieldset.plain-fieldset { gap: var(--space-3); }
+.leadership-notice h2 { font-size: var(--text-lg); }
+
+/* The team's channels: one card of disclosures (hotline, questions, messages, report-backs). */
+.channels { gap: var(--space-2); }
+.chan-section > summary { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.chan-section > summary .badge { text-transform: none; letter-spacing: 0.06em; }
+.chan-body { padding: 4px 12px 12px; display: grid; gap: var(--space-2); min-width: 0; }
+.chan-body h3 { font-size: var(--text-sm); color: var(--text-muted); margin-top: var(--space-2); }
+.chan-list { display: grid; gap: 6px; min-width: 0; }
+.chan-msg { overflow-wrap: anywhere; }
+.chan-msg .tag { color: var(--teal); }
+.chan-msg.is-new { border-color: var(--amber-dim); }
+.hotline-ration { margin: 0; font-family: var(--font-mono); font-size: 0.78rem; color: var(--amber); }
+.hotline-rules { margin: 0; }
+.proposal-answer { display: grid; gap: 6px; padding-top: 6px; }
+.verify-pick select { max-width: 100%; }
+.verify-inconclusive { justify-self: start; }
+
+/* The report-back as published: narrative, prepared events, the corrected marker; earlier ones to reread. */
+.report-back { display: grid; gap: var(--space-3); min-width: 0; }
+.report-backs { display: grid; gap: var(--space-2); }
+.report-back-item > .report-back { padding: 4px 12px 12px; }
+.corrected-marker { margin: 0; }
+.follow-panel { display: grid; gap: var(--space-2); min-width: 0; }
+.follow-received { display: grid; gap: var(--space-2); }
+
+/* The console: the adjudication panel, the hotline traffic, the queue and the claims. */
+.adj-sides { display: grid; gap: var(--space-4); grid-template-columns: 1fr; }
+@media (min-width: 860px) { .adj-sides { grid-template-columns: 1fr 1fr; } }
+.adj-side { display: grid; gap: var(--space-2); min-width: 0; align-content: start; }
+.adj-levers { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; font-size: var(--text-sm); }
+.adj-levers li { display: grid; gap: 2px; padding: 4px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.adj-levers li:last-child { border-bottom: 0; }
+.adj-event { display: grid; gap: 4px; padding: 8px 0; border-bottom: 1px solid var(--line); min-width: 0; }
+.adj-event:last-child { border-bottom: 0; }
+.adj-event .choice { padding: 4px 8px; }
+.adj-preview { display: grid; gap: var(--space-3); min-width: 0; }
+.adj-preview .report-back .card { padding: var(--space-3); }
+.hotline-row, .queue-item, .claim-row { display: grid; gap: 6px; padding: 8px 0; border-bottom: 1px solid var(--line); min-width: 0; overflow-wrap: anywhere; }
+.hotline-row:last-child, .claim-row:last-child { border-bottom: 0; }
+.hotline-row p, .queue-item p, .claim-row p { margin: 0; }
+.prepared-answers { display: flex; flex-wrap: wrap; gap: 6px; }
+.prepared-answers .btn { white-space: normal; text-align: left; }
+.alignment-line { margin: 0; font-size: var(--text-sm); }
+
+/* WP5b: the bar above every team and phone screen: Control's notices, which device writes, and the
+   side's materials (the card, the brief, the onboarding screen), each opening below the bar. */
+.team-bar { max-width: var(--measure); width: 100%; margin: 0 auto; padding: var(--space-3) var(--gutter) 0; display: grid; gap: var(--space-2); }
+.broadcasts { display: grid; gap: var(--space-2); }
+.broadcasts:empty { display: none; }
+.broadcast { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; border: 1px solid var(--amber-dim); border-left: 3px solid var(--amber); background: var(--panel); padding: var(--space-3) var(--space-4); min-width: 0; }
+.broadcast-text { flex: 1 1 16rem; margin: 0; color: var(--heading); font-weight: 600; }
+.writer-line { margin: 0; }
+.materials { display: grid; gap: var(--space-2); }
+.materials-buttons { display: flex; flex-wrap: wrap; gap: 8px; }
+.material-button.is-open { border-color: var(--amber); color: var(--amber); }
+.material-panel { max-height: 70vh; overflow-y: auto; }
+/* Release review fixes (R-15): on a team terminal (a TV at 150%) the card shows in full, with no box
+   scrolling inside the page and no cue that more is below. */
+.terminal-page .material-panel { max-height: none; overflow-y: visible; }
+.material-panel .card-title h2 { flex: 1 1 12rem; }
+.material-body { display: grid; gap: var(--space-3); min-width: 0; }
+.material-panel .system-card { border: 0; padding: 0; background: transparent; }
+.onboarding-steps { padding-left: 1.4rem; display: grid; gap: 2px; }
+.onboarding-authority { font-weight: 600; }
+
+/* The confidence poll (a phone's own answer, or the group's on its writing device). */
+.poll-card { border-left: 3px solid var(--teal); }
+.poll-items { gap: var(--space-4); }
+.poll-answered { margin: 0; }
+.poll-card dl.pairs dt { text-transform: none; letter-spacing: 0; font-family: var(--font-body); font-size: var(--text-sm); }
+.poll-open-note:empty { display: none; }
+
+/* Evidence reveal marks and the rerun without one item, beside the assessment as given. */
+.evidence-revealed { display: block; margin-top: 4px; }
+.evidence-reveal-text { color: var(--text); }
+.rerun select { max-width: 100%; }
+.rerun-result { display: grid; gap: var(--space-3); grid-template-columns: minmax(0, 1fr); padding: var(--space-3) 0; border-top: 1px solid var(--line); }
+@media (min-width: 600px) { .rerun-result { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); } }
+.rerun-col { display: grid; gap: 4px; align-content: start; padding-left: 10px; border-left: 2px solid var(--line-strong); min-width: 0; }
+.rerun-col.is-without { border-left-color: var(--teal); }
+.rerun-col p { margin: 0; }
+.rerun-col .tag { font-family: var(--font-mono); font-size: 0.66rem; letter-spacing: 0.14em; text-transform: uppercase; color: var(--teal); }
+.rerun-figure { font-size: var(--text-lg); color: var(--heading); }
+
+/* The follower view: the team's own screen as it stands, read only. */
+.follow-turn-view { display: grid; gap: var(--space-2); min-width: 0; }
+.follow-turn-view > h2 { font-size: var(--text-base); }
+.follow-section > .chan-body > .screen { gap: var(--space-3); }
+.follow-wait { margin: 0; }
+
+/* Observer notes saved from this page, with the server's stamp. */
+.observer-saved-wrap { display: grid; gap: 6px; }
+.observer-saved { padding-left: 1.3rem; display: grid; gap: 4px; font-size: var(--text-sm); overflow-wrap: anywhere; }
+.observer-stamp { color: var(--teal); }
+
+/* The console: the live strip, team devices, notices, the poll's returns and the debrief reveal. */
+.live-side dl.pairs dd.is-warn { color: var(--amber); }
+.live-side, .device-side, .poll-side { min-width: 0; }
+.device-side { display: grid; gap: 6px; padding: 8px 0; border-bottom: 1px solid var(--line); }
+.device-side p { margin: 0; }
+.device-list li, .notice-list li, .reveal-sections li { overflow-wrap: anywhere; }
+.poll-turn { display: grid; gap: 4px; padding: 6px 0; border-bottom: 1px solid var(--line); }
+.poll-turn h4 { font-size: var(--text-sm); }
+.poll-item-line { margin: 0; font-size: var(--text-sm); overflow-wrap: anywhere; }
+.projector-link { display: grid; gap: 4px; }
+.count.is-over { color: var(--red); }
+
+/* WP5b: the projector page (brief 10.4): large type for a room's screen, both sides side by side. */
+body.projector-page { font-size: clamp(1.05rem, 0.7rem + 0.7vw, 1.5rem); }
+body.projector-page .app.is-wide { max-width: 1800px; }
+body.projector-page h1 { font-size: clamp(1.8rem, 1.2rem + 1.6vw, 3rem); }
+.projector-body { display: grid; gap: var(--space-6); }
+.proj-turn, .proj-claims { display: grid; gap: var(--space-3); }
+.proj-turn > h2, .proj-claims > h2 { font-size: clamp(1.4rem, 1rem + 1vw, 2.2rem); color: var(--amber); border-bottom: 1px solid var(--line-strong); padding-bottom: 4px; }
+.proj-cols { display: grid; gap: var(--space-5); grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+.proj-side { display: grid; gap: var(--space-3); align-content: start; min-width: 0; background: var(--panel); border: 1px solid var(--line-strong); border-radius: var(--radius-md); padding: var(--space-4); }
+.proj-side > h3 { font-size: clamp(1.2rem, 0.9rem + 0.8vw, 1.8rem); color: var(--heading); }
+.proj-block { display: grid; gap: 4px; min-width: 0; overflow-wrap: anywhere; }
+.proj-block h4 { font-family: var(--font-mono); font-size: 0.72em; letter-spacing: 0.12em; text-transform: uppercase; color: var(--teal); }
+.proj-block p { margin: 0; }
+.proj-figure { font-size: 1.25em; font-weight: 700; color: var(--heading); }
+.proj-posture { font-weight: 600; color: var(--heading); }
+.proj-label { color: var(--text-muted); }
+.proj-event { border-left: 2px solid var(--amber); padding-left: 8px; }
+.proj-claim-list { list-style: none; display: grid; gap: var(--space-3); }
+.proj-claim { overflow-wrap: anywhere; }
+.proj-claim .badge { font-size: 0.7em; }
+@media (max-width: 720px) { .proj-cols { grid-template-columns: minmax(0, 1fr); } }
+
+/* Release review fixes (R-13): a section the projector scrolls to stops below the sticky top bar. */
+.proj-turn, .proj-claims { scroll-margin-top: 5rem; }
