@@ -1,0 +1,691 @@
+// TIN PROPHET (sealed research lab) — console-run.js
+// Console simplification (16 December 2026; brief section 2 point 4 and section 8): the "Run" view of the
+// facilitator's session page, the default. Loaded before app.js, which calls window.LabRunView(core)
+// once with its own helpers (core: el, UI, api, fshape, store, renderIfChanged, releaseView, partStatus,
+// pollNow, stageName, stageList, turnNumbers, isTurnStage, turnOfStage, stepLabel, timerLeftText,
+// retentionBasis, stageAdvance, missingQuestionText, draftTurnNodes).
+//
+// Top to bottom: a status strip (the session, the stage, the turn clock with pause and extra time, one
+// line per side), the one next action with the card it needs in place under it, "Needs you" (only when
+// something waits for Control), then tabs that hold the page's existing cards unchanged. The view never
+// builds a card: it moves the nodes app.js draws (ctx.parts) into place, and moves only those that are
+// out of place, so typing, focus and an open confirmation survive the console's refresh. "All controls"
+// puts every card back in the page's old order.
+//
+// It shows nothing the session page did not already have: every line is read from the same payloads
+// (GET /api/sessions/:id, .../ai, .../adjudication), and every action calls a route the existing cards
+// already call (POST .../advance, .../timer, .../close), or presses the existing card's own button.
+(function () {
+  "use strict";
+
+  // The tabs, each tab's cards (its home) and the Run tab's fold; docs/console-map.md is checked against
+  // this table (lab-server/test/console-map.test.js).
+  var MAP = {
+    tabs: [["run", "Run"], ["teams", "Teams and codes"], ["system", "The system"], ["records", "Records"], ["messages", "Messages"], ["settings", "Settings"], ["export", "Export and close"]],
+    tabParts: {
+      teams: ["liveStrip", "codes", "devices"],
+      system: ["ai", "live", "fallbacks", "adversary", "transcripts", "shifts"],
+      records: ["drafts", "earlier", "adjudication", "branch", "claims", "polls", "survey", "notesNote"],
+      messages: ["queue", "answered", "hotline", "inject", "notices"],
+      settings: ["head", "settings"],
+      export: ["exports", "reveal", "debrief", "close"]
+    },
+    // The cards at the foot of the Run tab, folded, at any stage where they are not in its main list.
+    fold: ["stage", "steps", "timer"]
+  };
+
+  window.LabRunView = function (core) {
+    var el = core.el, UI = core.UI, api = core.api, fshape = core.fshape;
+
+    var TABS = MAP.tabs.map(function (t) { return { id: t[0], label: t[1] }; });
+    var TAB_IDS = {};
+    TABS.forEach(function (t) { TAB_IDS[t.id] = t; });
+    // Each tab's cards, in order (the Run tab's follow the stage: stagePlan).
+    var TAB_PARTS = MAP.tabParts;
+    // The cards that move between views and tabs (the strip, the next action and "Needs you" stay put).
+    var MOVABLE = ["head", "liveStrip", "codes", "devices", "stage", "steps", "timer", "hotline", "queue", "answered", "drafts", "earlier", "polls",
+      "inject", "notices", "branch", "adjudication", "claims", "shifts", "ai", "live", "fallbacks", "adversary", "transcripts", "survey", "reveal",
+      "settings", "exports", "close", "debrief", "notesNote"];
+    var TITLES = {
+      head: "This session", liveStrip: "Live", codes: "Codes and links", devices: "Team devices", stage: "Stage", steps: "Steps", timer: "Timer",
+      hotline: "Hotline", queue: "Questions and requests", drafts: "Live drafts", earlier: "Earlier turns", polls: "Confidence poll", inject: "Inject",
+      notices: "Notices", branch: "Branch", adjudication: "Adjudication", claims: "Claims", shifts: "Assessment shifts", ai: "AI review",
+      live: "Live system", fallbacks: "Model fallbacks", adversary: "Adversary move", transcripts: "Assistant transcripts", survey: "Survey",
+      reveal: "Debrief reveal", settings: "Settings", exports: "Exports", close: "Close", notesNote: "Observers' notes"
+    };
+    // The cards at the foot of the Run tab, folded, at any stage where they are not in its main list.
+    var FOLD = MAP.fold;
+
+    function sessionPath(s) { return "/api/sessions/" + encodeURIComponent(s.id); }
+    function groupSides(s) {
+      var sides = fshape.sides(s);
+      var keys = Object.keys(sides).length ? Object.keys(sides) : Object.keys(fshape.codes(s).sides);
+      return keys.filter(function (k) { return !(sides[k] && sides[k].kind === "simulated"); });
+    }
+    function plural(n, one, many) { return n + " " + (n === 1 ? one : (many || one + "s")); }
+    function listWords(items) { return items.length <= 1 ? items.join("") : items.slice(0, -1).join(", ") + " and " + items[items.length - 1]; }
+
+    // A card the session's mode or condition never uses is not shown in the Run view (it says so in
+    // All controls): the simulated adversary in a duel, the live system outside condition C.
+    function available(name, s) {
+      if (name === "adversary") return s.mode === "lab";
+      if (name === "ai" || name === "live") return s.condition === "C";
+      if (name === "fallbacks") return s.condition === "C" || s.mode === "lab";
+      if (name === "debrief") return !!s.debrief;
+      return true;
+    }
+
+    function reportBackOut(s, n) { var rb = s.reportBacks && s.reportBacks[String(n)]; return !!(rb && !rb.withdrawn); }
+    function branchNeeded(s, n) {
+      var turns = core.turnNumbers(s);
+      return n === 1 && turns.indexOf(2) >= 0 && !(fshape.branch(s).confirmed);
+    }
+    function adversaryWaiting(s, n) {
+      if (s.mode !== "lab") return false;
+      var adv = s.adversaryReview && s.adversaryReview[String(n)];
+      return !(adv && adv.status === "approved");
+    }
+    // The simulated adversary's move for turn n is generated and waits for Control's approval.
+    function adversaryToApprove(s, n) {
+      if (s.mode !== "lab") return false;
+      var adv = s.adversaryReview && s.adversaryReview[String(n)];
+      return !!(adv && adv.generated && adv.status !== "approved" && adv.status !== "failed");
+    }
+    // Condition C: the sides whose turn-n assessment is generated and waits for Control's approval (the
+    // team cannot go on with it until then).
+    function assessmentsToApprove(s, n) {
+      if (s.condition !== "C") return [];
+      return Object.keys(s.aiReview || {}).filter(function (side) {
+        var r = (s.aiReview[side] || {})[String(n)] || {};
+        return !!(r.generated && r.status !== "approved" && r.status !== "superseded" && r.status !== "failed");
+      });
+    }
+
+    // What the Run tab holds at this stage, and which card sits in place under the next action.
+    function stagePlan(s) {
+      var lab = s.mode === "lab";
+      if (s.status === "closed") return { run: ["exports", "close"], inPlace: [] };
+      var m = /^(turn|statements)(\d+)$/.exec(s.stage || "");
+      if (s.stage === "setup") return { run: ["codes", "devices"], inPlace: [] };
+      if (s.stage === "briefing") return { run: ["codes", "devices", "survey"], inPlace: [] };
+      if (m && m[1] === "turn") {
+        // Review fixes (R3): a lab-mode move waiting for approval is shown in place under the next action.
+        var approve = lab && adversaryToApprove(s, Number(m[2]));
+        return { run: ["steps", "timer"].concat(lab && !approve ? ["adversary"] : []), inPlace: approve ? ["adversary"] : [] };
+      }
+      if (m) {
+        var n = Number(m[2]);
+        var inPlace = lab && adversaryWaiting(s, n) ? ["adversary"] : (branchNeeded(s, n) ? ["branch"] : (!reportBackOut(s, n) ? ["adjudication"] : []));
+        var run = ["adjudication"].concat(n === 1 && core.turnNumbers(s).indexOf(2) >= 0 ? ["branch"] : [], lab ? ["adversary"] : [], ["claims"]);
+        return { run: run.filter(function (p) { return inPlace.indexOf(p) < 0; }), inPlace: inPlace };
+      }
+      if (s.stage === "survey") return { run: ["survey", "polls"], inPlace: [] };
+      if (s.stage === "debrief") return { run: ["reveal", "debrief"], inPlace: [] };
+      return { run: [], inPlace: [] };
+    }
+
+    // ---------------------------------------------------------------- the next action
+
+    // What is still open for Control, in words, for the advance confirmations.
+    function outstanding(s) {
+      var items = (s.queue && s.queue.items) || [];
+      var requests = items.filter(function (i) { return i.type === "request"; }).length;
+      var held = items.filter(function (i) { return i.type === "hotline" && i.status === "held"; }).length;
+      var out = [];
+      if (requests) out.push(plural(requests, "question or request", "questions or requests") + " waiting for an answer");
+      if (held) out.push(plural(held, "hotline message") + " held");
+      return out.length ? " Still open: " + out.join("; ") + "." : "";
+    }
+
+    function missingInTurn(s, n) {
+      var out = [];
+      groupSides(s).forEach(function (side) {
+        var sub = fshape.submission(s, side, n);
+        var what = [];
+        if (!(sub && sub.record)) what.push("no decision");
+        // A turn the lock expiry closed needs no statement (the lock ends the side's turn), as on the server
+        // (session.js missingForTurn).
+        if (!(sub && (sub.statement || sub.statementDeclined || sub.locked)) && !(s.statementsReleased && s.statementsReleased[String(n)])) what.push("no public statement");
+        if (what.length) out.push(fshape.sideName(s, side) + ": " + what.join(" and "));
+      });
+      if (adversaryWaiting(s, n)) out.push("the simulated adversary's move is not approved");
+      return out;
+    }
+
+    function nextPlan(s) {
+      var stages = core.stageList(s);
+      var idx = stages.indexOf(s.stage);
+      var next = idx >= 0 && idx < stages.length - 1 ? stages[idx + 1] : null;
+      var rehearsal = !!(s.settings && s.settings.rehearsal);
+      var sides = groupSides(s);
+      if (s.status === "closed") return { kind: "none", label: "The session is closed", text: "Every code has stopped working. The exports remain available under Export and close, where the session can also be deleted once the exports are safe." };
+      var m = /^(turn|statements)(\d+)$/.exec(s.stage || "");
+      if (s.stage === "setup") {
+        var live = (s.live && s.live.sides) || {};
+        var notIn = sides.filter(function (k) { var v = live[k] || {}; return !(v.writer || (v.devices || []).length); }).map(function (k) { return fshape.sideName(s, k); });
+        return { kind: "advance", to: "briefing", label: "Open the briefing", question: "Open the briefing for both teams? Each team's screen moves from the waiting screen to its onboarding screen and brief.",
+          text: "Each team reads its onboarding screen and brief, then presses Ready. " + (notIn.length ? "No device has signed in yet for " + listWords(notIn) + ": the codes are under Teams and codes." : "Every team has a device signed in.") };
+      }
+      if (s.stage === "briefing") {
+        var notReady = sides.filter(function (k) { return !fshape.ready(s, k); }).map(function (k) { return fshape.sideName(s, k); });
+        return { kind: "advance", to: next, label: notReady.length ? "Open " + core.stageName(next) + " anyway" : "Open " + core.stageName(next),
+          question: (notReady.length ? listWords(notReady) + (notReady.length === 1 ? " has" : " have") + " not pressed Ready. Open " + core.stageName(next) + " anyway?" : "Open " + core.stageName(next) + " for both teams?") + outstanding(s),
+          yesLabel: notReady.length ? "Open anyway" : "Open " + core.stageName(next),
+          text: notReady.length ? "Not ready yet: " + listWords(notReady) + ". You can open the turn anyway." : "Both teams have pressed Ready." };
+      }
+      if (m && m[1] === "turn") {
+        var n = Number(m[2]);
+        // Review fixes (R3): an approval Control can give comes before going on without it.
+        if (adversaryToApprove(s, n)) return { kind: "card", card: "adversary", buttons: ["Approve move"], label: "Approve the adversary's move",
+          text: "The simulated adversary's Turn " + n + " move is ready. Read it in the card below, then approve it. The report-back needs it." };
+        var toApprove = assessmentsToApprove(s, n).map(function (k) { return fshape.sideName(s, k); });
+        if (toApprove.length) return { kind: "jump", card: "ai", label: toApprove.length > 1 ? "Approve the assessments" : "Approve the assessment",
+          text: listWords(toApprove) + (toApprove.length > 1 ? " are" : " is") + " waiting for " + (toApprove.length > 1 ? "their" : "its") + " Turn " + n + " assessment: " + (toApprove.length > 1 ? "the teams cannot go on until you approve them." : "the team cannot go on until you approve it.") + " Read it in the AI review card (The system), then approve it." };
+        var missing = missingInTurn(s, n);
+        // The sides whose turn the lock expiry closed without a public statement (nothing is missing for them).
+        var lockedNoStatement = groupSides(s).filter(function (k) { var sub = fshape.submission(s, k, n); return !!(sub && sub.locked && !sub.statement && !sub.statementDeclined); }).map(function (k) { return fshape.sideName(s, k); });
+        var inWords = lockedNoStatement.length ? " The clock's lock ended the turn of " + listWords(lockedNoStatement) + " with no public statement." : "";
+        // Review fixes (R1): every advance is confirmed. With something missing, the confirmation says what;
+        // the server's override (which names what the server finds missing) opens at once if it refuses.
+        return { kind: "advance", to: next, openOverride: missing.length > 0,
+          label: missing.length ? "Go to Report-back " + n + " anyway" : "Go to Report-back " + n,
+          question: missing.length
+            ? "Close Turn " + n + " now? Still missing: " + missing.join("; ") + "." + outstanding(s) + " If the server agrees that something is missing, you are then asked to confirm the override."
+            : "Close Turn " + n + " and open Report-back " + n + "? " + (inWords ? "Both teams' decisions are in." + inWords : "Both teams' decisions and statements are in.") + outstanding(s),
+          yesLabel: missing.length ? "Close the turn" : null,
+          text: missing.length ? "Still missing: " + missing.join("; ") + ". You can go anyway: you confirm, then confirm the override, which is recorded; what is missing stays missing." : (inWords ? "Both teams' decisions are in." + inWords : "Both teams have committed their decision and their public statement.") };
+      }
+      if (m) {
+        var t = Number(m[2]);
+        if (s.mode === "lab" && adversaryWaiting(s, t)) return { kind: "card", card: "adversary", buttons: ["Approve move", "Generate the move now"], label: "Approve the adversary's move", text: "The simulated adversary's Turn " + t + " move is not approved yet. Read it in the card below, then approve it (or generate it, if it has not been)." };
+        if (branchNeeded(s, t)) {
+          var b = fshape.branch(s);
+          var hasSuggestion = b.suggested && Object.keys(b.suggested).length;
+          return { kind: "card", card: "branch", buttons: ["Confirm branch", "Re-confirm branch"], label: "Confirm the branch", disabled: !hasSuggestion,
+            text: hasSuggestion ? "Turn 2 opens from the cells confirmed here. The suggestion and its rule are below; change a cell only for a reason you can give. Then publish the report-back." : "The branch suggestion is not ready yet: it appears once both sides' Turn 1 is in." };
+        }
+        if (!reportBackOut(s, t)) return { kind: "card", card: "adjudication", buttons: ["Publish the report-back"], label: "Publish the report-back",
+          text: "Each side reads its report-back once it is published. Below: add a narrative or a prepared event if needed, press Preview to read exactly what each side will see, then publish." };
+        if (next === "survey") {
+          return { kind: "advance", to: next, label: "Open the survey",
+            question: (rehearsal ? "Open the survey? Play ends for both teams." : "Open the survey? This ends play for both teams: no turn can be played or changed after it. You can still come back, with a reason, until the first survey answer is in or the debrief is opened; after that play cannot be reopened in this session.") + outstanding(s),
+            yesLabel: rehearsal ? null : "End play for both teams",
+            text: "The Turn " + t + " report-back is published. Opening the survey ends play: each participant answers on their phone, before any discussion." };
+        }
+        return { kind: "advance", to: next, label: "Open " + core.stageName(next), question: "Open " + core.stageName(next) + " for both teams?" + outstanding(s),
+          text: "The Turn " + t + " report-back is published." + (outstanding(s) ? outstanding(s) : "") };
+      }
+      if (s.stage === "survey") {
+        var c = fshape.counts(s);
+        return { kind: "advance", to: next, label: "Open the debrief",
+          question: "Open the debrief for both teams?" + (rehearsal ? "" : " Once it is open, play can no longer be reopened in this session.") + (c.survey < c.consented ? " Only " + c.survey + " of " + c.consented + " surveys are in." : ""),
+          text: "Surveys in: " + c.survey + " of " + c.consented + " participants who consented." + (c.survey < c.consented ? " Wait for the rest before you open the debrief." : " Every survey is in.") };
+      }
+      if (s.stage === "debrief") return { kind: "close", label: "Close the session",
+        question: "Close this session? All group and observer codes stop working; every terminal and phone will show 'This session has closed'. Tell the room first. Exports remain available.",
+        text: "Show the reveal section by section from the Debrief reveal card below. Download the exports (Export and close) before you close: closing stops every code." };
+      return { kind: "none", label: "No next action", text: "" };
+    }
+
+    // ---------------------------------------------------------------- "Needs you"
+
+    function needsItems(s, ai) {
+      var out = [];
+      var sideName = function (k) { return fshape.sideName(s, k); };
+      var items = (s.queue && s.queue.items) || [];
+      var kinds = { clarification: "question about the materials", rfi: "request for information", third_party: "message to a third party" };
+      items.forEach(function (i) {
+        if (i.type === "request") out.push({ key: "q:" + i.id, text: sideName(i.side) + " · " + (kinds[i.kind] || i.kind) + (i.turn ? " · Turn " + i.turn : "") + ": “" + String(i.text || "") + "”", button: "Answer", part: "queue", selector: '[id="answer-' + i.id + '"]' });
+        else if (i.type === "hotline" && i.status === "held") out.push({ key: "h:" + i.id, text: sideName(i.side) + " · hotline message held: “" + String(i.text || "") + "”", button: "Hold or release", part: "hotline", selector: '[data-message="' + i.id + '"] button' });
+      });
+      var reasoning = (ai && ai.reasoning) || {};
+      Object.keys(reasoning).forEach(function (side) {
+        Object.keys(reasoning[side] || {}).forEach(function (tn) {
+          var r = reasoning[side][tn] || {};
+          if (r.status === "held") out.push({ key: "rs:" + side + ":" + tn, text: sideName(side) + "'s Turn " + tn + " reasoning is held by a check.", button: "Review it", part: "ai", selector: '.reasoning-card[data-side="' + side + '"][data-turn="' + tn + '"]' });
+          if (r.status === "unavailable") out.push({ key: "ru:" + side + ":" + tn, text: sideName(side) + "'s Turn " + tn + " reasoning could not be had from the model; the team reads that none is available.", button: "Look", part: "ai", selector: '.reasoning-card[data-side="' + side + '"][data-turn="' + tn + '"]' });
+        });
+      });
+      if (s.condition === "C") Object.keys(s.aiReview || {}).forEach(function (side) {
+        Object.keys(s.aiReview[side] || {}).forEach(function (tn) {
+          var r = s.aiReview[side][tn] || {};
+          if (r.status === "failed") out.push({ key: "af:" + side + ":" + tn, text: sideName(side) + "'s Turn " + tn + " assessment failed to generate.", button: "Look", part: "ai" });
+          else if (r.generated && r.status !== "approved" && r.status !== "superseded") out.push({ key: "aa:" + side + ":" + tn, text: sideName(side) + "'s Turn " + tn + " assessment awaits your approval.", button: "Review it", part: "ai" });
+        });
+      });
+      if (s.mode === "lab") Object.keys(s.adversaryReview || {}).forEach(function (tn) {
+        var a = s.adversaryReview[tn] || {};
+        if (a.status === "failed") out.push({ key: "vf:" + tn, text: "The simulated adversary's Turn " + tn + " move failed to generate.", button: "Look", part: "adversary" });
+        else if (a.generated && a.status !== "approved") out.push({ key: "va:" + tn, text: "The simulated adversary's Turn " + tn + " move awaits your approval.", button: "Review it", part: "adversary" });
+      });
+      var inTurn = core.isTurnStage(s.stage) && s.status !== "closed";
+      var live = (s.live && s.live.sides) || {};
+      var turn = core.turnOfStage(s.stage);
+      var t = s.timer || {};
+      var tSides = t.sides || {};
+      groupSides(s).forEach(function (side) {
+        var v = live[side] || {};
+        var m = v.model || {};
+        if (inTurn && v.mode !== "any" && !v.writer) out.push({ key: "w:" + side, text: sideName(side) + " has no writing device: the next device that records anything writes.", button: "Team devices", part: "devices" });
+        else if (inTurn && v.mode !== "any" && v.writer && !v.writer.connected) out.push({ key: "wc:" + side, text: sideName(side) + "'s writing device (" + v.writer.label + ") is not in contact.", button: "Team devices", part: "devices" });
+        if (m.fallbacksThisTurn) out.push({ key: "f:" + side, text: sideName(side) + "'s system fell back to scripted content " + plural(m.fallbacksThisTurn, "time") + " this turn.", button: "Model fallbacks", part: "fallbacks" });
+        else if (m.last && m.last.outcome && m.last.outcome !== "ok" && m.usesModel) out.push({ key: "fl:" + side, text: sideName(side) + "'s last model call: " + m.last.kind + ", " + m.last.outcome + ".", button: "Model fallbacks", part: "fallbacks" });
+        var sub = turn ? fshape.submission(s, side, turn) : null;
+        var expired = !!(tSides[side] && tSides[side].expired) || !!(t.expired || t.expiredAt);
+        if (inTurn && expired && !(sub && sub.record)) out.push({ key: "x:" + side, text: "The clock has run out and " + sideName(side) + "'s decision is not in.", button: "Timer", part: "timer", extend: side });
+      });
+      if ((s.condition === "C" || s.mode === "lab") && s.providerNow && s.providerNow.available === false && s.status !== "closed") out.push({ key: "pv", text: "The model provider is not available on the server now: every call falls back to scripted content.", button: "Live system", part: s.condition === "C" ? "live" : "fallbacks" });
+      if (s.stage === "survey") {
+        var c = fshape.counts(s);
+        if (c.survey < c.consented) out.push({ key: "sv", text: (c.consented - c.survey) + " of " + c.consented + " surveys are still outstanding.", button: "Survey counts", part: "survey" });
+      }
+      // The header's warnings (kept under Settings in this view), unless the session is a rehearsal on the stand-in provider.
+      var provider = fshape.provider(s);
+      if ((s.condition === "C" || s.mode === "lab") && core.retentionBasis(s) === "none" && provider !== "local" && !(provider === "mock" && s.settings && s.settings.rehearsal) && s.status !== "closed") out.push({ key: "rt", text: "No basis is recorded for sending participants' text to the model provider. Do not run this session with participants.", button: "Read it", part: "head" });
+      if (s.status !== "closed" && s.settings && s.settings["ai.fallbacks"] === "default" && s.providerNow && s.providerNow.fallbacks === "default" && provider !== "local") out.push({ key: "fb", text: "The refusal fallback is on: another model may answer a call the configured model declines.", button: "Settings", part: "settings" });
+      if (s.consentStatus && !s.consentStatus.present && s.status !== "closed") out.push({ key: "cs", text: "No consent text is configured on the lab server: participants cannot record consent.", button: "Stage", part: "stage" });
+      return out;
+    }
+
+    // ---------------------------------------------------------------- build
+
+    function build(ctx, o) {
+      var parts = ctx.parts;
+      var R = { view: o.view, tab: TAB_IDS[o.tab] ? o.tab : "run", lastS: null, placeOf: {}, heads: {}, pointers: {}, tabButtons: {}, panels: {} };
+      ctx.run = R;
+
+      // The view switch, above both views.
+      var bRun = el("button", { type: "button", class: "btn btn-small", id: "viewRun" }, "Run view");
+      var bAll = el("button", { type: "button", class: "btn btn-small", id: "viewAll" }, "All controls");
+      bRun.addEventListener("click", function () { select("run", R.tab, { user: true }); });
+      bAll.addEventListener("click", function () { select("all", R.tab, { user: true }); });
+      R.switcher = el("div", { class: "view-switch actions", role: "group", "aria-label": "Console view" }, [bRun, bAll,
+        el("span", { class: "muted small view-hint" }, "The Run view shows what the stage needs; All controls shows every card in one long page.")]);
+      R.viewButtons = { run: bRun, all: bAll };
+
+      // The tabs: real buttons, one selected; arrow keys, Home and End move between them.
+      var tablist = el("div", { class: "run-tabs", role: "tablist", "aria-label": "Console sections" });
+      var panelsWrap = el("div", { class: "run-panels" });
+      TABS.forEach(function (t) {
+        var b = el("button", { type: "button", role: "tab", id: "tab-" + t.id, "aria-controls": "panel-" + t.id, class: "run-tab" }, t.label);
+        b.addEventListener("click", function () { select("run", t.id, { user: true }); });
+        R.tabButtons[t.id] = b;
+        tablist.appendChild(b);
+        var p = el("div", { role: "tabpanel", id: "panel-" + t.id, "aria-labelledby": "tab-" + t.id, class: "run-panel screen" });
+        R.panels[t.id] = p;
+        panelsWrap.appendChild(p);
+      });
+      tablist.addEventListener("keydown", function (e) {
+        var ids = TABS.map(function (t) { return t.id; });
+        var i = ids.indexOf(R.tab);
+        var to = null;
+        if (e.key === "ArrowRight") to = ids[(i + 1) % ids.length];
+        else if (e.key === "ArrowLeft") to = ids[(i - 1 + ids.length) % ids.length];
+        else if (e.key === "Home") to = ids[0];
+        else if (e.key === "End") to = ids[ids.length - 1];
+        if (!to) return;
+        e.preventDefault();
+        select("run", to, { user: true });
+        R.tabButtons[to].focus();
+      });
+      R.inPlace = el("div", { class: "run-inplace screen", id: "runInPlace" });
+      R.foldBody = el("div", { class: "screen" });
+      R.fold = el("details", { class: "run-fold", id: "runFold" }, [el("summary", null, "Back, the stage list, steps and the clock"), R.foldBody]);
+      R.settingsBody = el("div", { class: "screen" });
+      R.settingsFold = el("details", { class: "run-fold", id: "settingsFold" }, [el("summary", null, "Every setting of this session"), R.settingsBody]);
+      R.settingsFoldFor = null;
+      R.stageNote = el("p", { class: "muted small", id: "runStageNote" });
+      // Review fixes (R2): "Needs you" sits above the card in place, so it is on the first screen at every stage.
+      UI.append(o.runBox, [parts.strip, parts.next, parts.needs, R.inPlace, el("div", { class: "run-tabs-wrap" }, [tablist, panelsWrap])]);
+      parts.needs.hidden = true;
+      R.boxes = o;
+
+      function heading(name) {
+        if (name === "answered" || name === "debrief") return null;
+        if (!R.heads[name]) R.heads[name] = el("h2", { class: "section-head", id: "run-h-" + name, tabindex: "-1" }, TITLES[name] || name);
+        return R.heads[name];
+      }
+      function pointer(tab, name, where) {
+        var key = tab + ":" + name + ":" + where;
+        if (!R.pointers[key]) {
+          var go = el("button", { type: "button", class: "btn btn-small btn-quiet" }, "Go to it");
+          go.addEventListener("click", function () { jump(name); });
+          R.pointers[key] = el("p", { class: "muted small run-pointer", "data-part": name }, [(TITLES[name] || name) + (where === "inplace" ? " is shown above, under the next action. " : " is on the Run tab at this stage. "), go]);
+        }
+        return R.pointers[key];
+      }
+      // Put `nodes` into `box` in order, moving only the nodes that are out of place.
+      function place(box, nodes) {
+        nodes = nodes.filter(Boolean);
+        for (var i = 0; i < nodes.length; i++) if (box.childNodes[i] !== nodes[i]) box.insertBefore(nodes[i], box.childNodes[i] || null);
+        while (box.childNodes.length > nodes.length) box.removeChild(box.lastChild);
+      }
+      function withHead(name) { return [heading(name), parts[name]]; }
+
+      function layout(s) {
+        s = s || R.lastS;
+        R.viewButtons.run.setAttribute("aria-pressed", R.view === "run" ? "true" : "false");
+        R.viewButtons.all.setAttribute("aria-pressed", R.view === "all" ? "true" : "false");
+        R.viewButtons.run.classList.toggle("btn-primary", R.view === "run");
+        R.viewButtons.all.classList.toggle("btn-primary", R.view === "all");
+        place(o.viewHolder, R.view === "run" ? [o.runBox, o.park] : [o.allBox]);
+        if (R.view === "all") {
+          place(o.allTop, [parts.head]);
+          place(o.allBox, o.allNodes);
+          place(o.park, [parts.earlier, parts.notesNote]);
+          return;
+        }
+        place(o.allTop, []);
+        TABS.forEach(function (t) {
+          var on = t.id === R.tab;
+          R.tabButtons[t.id].setAttribute("aria-selected", on ? "true" : "false");
+          R.tabButtons[t.id].setAttribute("tabindex", on ? "0" : "-1");
+          R.panels[t.id].hidden = !on;
+        });
+        if (!s) { place(o.park, MOVABLE.map(function (n) { return parts[n]; })); return; }
+        var plan = stagePlan(s);
+        var ok = function (n) { return available(n, s); };
+        var inPlace = plan.inPlace.filter(ok);
+        var runMain = plan.run.filter(ok);
+        var fold = FOLD.filter(function (n) { return runMain.indexOf(n) < 0 && inPlace.indexOf(n) < 0; });
+        var placeOf = {};
+        inPlace.forEach(function (n) { placeOf[n] = "inplace"; });
+        MOVABLE.forEach(function (n) {
+          if (placeOf[n]) return;
+          if (!ok(n)) { placeOf[n] = "park"; return; }
+          if (R.tab !== "run" && (TAB_PARTS[R.tab] || []).indexOf(n) >= 0) placeOf[n] = R.tab;
+          else if (runMain.indexOf(n) >= 0) placeOf[n] = "run";
+          else if (fold.indexOf(n) >= 0) placeOf[n] = "fold";
+          else {
+            var home = TABS.filter(function (t) { return (TAB_PARTS[t.id] || []).indexOf(n) >= 0; })[0];
+            placeOf[n] = home ? home.id : "park";
+          }
+        });
+        R.placeOf = placeOf;
+        place(R.inPlace, [].concat.apply([], inPlace.map(withHead)));
+        R.inPlace.hidden = !inPlace.length;
+        // The Run tab: what this stage needs, then the fold.
+        R.stageNote.textContent = "At " + core.stageName(s.stage) + (s.status === "closed" ? " (closed)" : "") + ", this tab holds only what the stage needs. The other tabs hold every other card.";
+        var runNodes = [R.stageNote];
+        runMain.forEach(function (n) { runNodes = runNodes.concat(placeOf[n] === "run" ? withHead(n) : [pointer("run", n, "elsewhere")]); });
+        place(R.foldBody, [].concat.apply([], fold.filter(function (n) { return placeOf[n] === "fold"; }).map(withHead)));
+        R.fold.hidden = !fold.length;
+        runNodes.push(R.fold);
+        place(R.panels.run, runNodes);
+        // Every other tab: its cards, or a pointer to where a card is shown at this stage.
+        TABS.forEach(function (t) {
+          if (t.id === "run") return;
+          var nodes = [];
+          (TAB_PARTS[t.id] || []).filter(ok).forEach(function (n) {
+            if (placeOf[n] === t.id) nodes = nodes.concat(n === "settings" ? [R.settingsFold] : withHead(n));
+            else if (placeOf[n] === "inplace") nodes.push(pointer(t.id, n, "inplace"));
+            else if (placeOf[n] === "run" || placeOf[n] === "fold") nodes.push(pointer(t.id, n, "run"));
+          });
+          place(R.panels[t.id], nodes);
+        });
+        // Settings: open until Turn 1 has opened, folded after (Control may open it again).
+        var turn1Opened = !!(s.turnReleasedAt && s.turnReleasedAt["1"]) || s.status === "closed";
+        if (R.settingsFoldFor !== turn1Opened) { R.settingsFold.open = !turn1Opened; R.settingsFoldFor = turn1Opened; }
+        place(R.settingsBody, placeOf.settings === "settings" ? [parts.settings] : []);
+        place(o.park, MOVABLE.filter(function (n) { return placeOf[n] === "park"; }).map(function (n) { return parts[n]; }));
+      }
+
+      // Choose the view and the tab; remembered for this browser tab, and written into the address when
+      // Control chose it (so a reload keeps it).
+      function select(view, tab, opts) {
+        opts = opts || {};
+        var changedView = view !== R.view;
+        R.view = view === "all" ? "all" : "run";
+        if (TAB_IDS[tab]) R.tab = tab;
+        core.store.set("console.view", R.view);
+        core.store.set("console.tab." + ctx.id, R.tab);
+        if (opts.user) {
+          var hash = "#console/session/" + encodeURIComponent(ctx.id) + "/" + R.view + (R.view === "run" && R.tab !== "run" ? "/" + R.tab : "");
+          try { history.replaceState(null, "", location.pathname + location.search + hash); } catch (e) { /* the address stays */ }
+        }
+        layout(null);
+        // The Settings card is grouped in the Run view only: the next poll redraws it (unless it is being edited).
+        if (changedView) core.pollNow(true);
+      }
+      R.select = function (view, tab) { select(view, tab, {}); };
+
+      // Show a card: select the tab that holds it (or open the Run tab's fold), then bring it into view and
+      // put the focus on `selector` inside it, else on its heading.
+      function jump(name, selector) {
+        var where = R.placeOf[name];
+        if (where !== "inplace") {
+          var tab = where === "run" || where === "fold" ? "run" : (TAB_IDS[where] ? where : null);
+          if (!tab) { var home = TABS.filter(function (t) { return (TAB_PARTS[t.id] || []).indexOf(name) >= 0; })[0]; tab = home ? home.id : "run"; }
+          select("run", tab, { user: true });
+          if (R.placeOf[name] === "fold") R.fold.open = true;
+          if (R.placeOf[name] === "settings" && name === "settings") R.settingsFold.open = true;
+        }
+        var node = ctx.parts[name];
+        var target = selector ? node.querySelector(selector) : null;
+        var focusable = target && /^(INPUT|TEXTAREA|SELECT|BUTTON|A)$/.test(target.tagName) ? target : null;
+        var head = R.heads[name];
+        (target || head || node).scrollIntoView({ block: "start" });
+        if (focusable) focusable.focus({ preventScroll: true });
+        else if (head) head.focus({ preventScroll: true });
+      }
+      R.jump = jump;
+
+      R.layout = layout;
+      R.update = function (s, ai, adj) {
+        R.lastS = s;
+        // All controls shows none of the Run view's own parts: they are drawn while the Run view is shown
+        // (switching views asks for a fresh poll at once).
+        if (R.view === "run") { strip(ctx, s); nextAction(ctx, s); needs(ctx, s, ai); earlier(ctx, s); notesNote(ctx); tabCounts(R, s, ai); }
+        layout(s);
+      };
+      return R;
+    }
+
+    // ---------------------------------------------------------------- the status strip
+
+    function sideLine(s, side) {
+      var live = ((s.live && s.live.sides) || {})[side] || {};
+      var turn = core.turnOfStage(s.stage);
+      var bits = [];
+      var st = (s.stepNow || {})[side] || live.step || null;
+      if (core.isTurnStage(s.stage) && st) bits.push("Turn " + st.turn + ", " + core.stepLabel(st.step) + (st.overdue ? " (suggested time passed)" : ""));
+      if (s.stage === "briefing") bits.push(fshape.ready(s, side) ? "ready" : "not ready");
+      if (turn) {
+        var sub = fshape.submission(s, side, turn);
+        bits.push(sub && sub.record ? "decision in" : "no decision yet");
+        if (sub && sub.statementDeclined) bits.push("no public statement (chosen)");
+        else if (sub && sub.statement) bits.push("statement in");
+        else if (!(s.statementsReleased && s.statementsReleased[String(turn)])) bits.push("no statement yet");
+      }
+      var w = live.writer;
+      if (s.status === "closed") return { side: side, name: fshape.sideName(s, side), text: bits.length ? bits.join(" · ") : "the session is closed", warn: false };
+      // Review fixes (R7): before play no device holds the writing slot (the first to write takes it), so the
+      // line counts the devices signed in rather than warn of no writing device.
+      var devices = (live.devices || []).length;
+      var playing = core.isTurnStage(s.stage);
+      bits.push(live.mode === "any" ? "any device writes" : (w ? "writing device " + w.label + (w.connected ? "" : " (not in contact)")
+        : (playing ? "no writing device" : (devices ? plural(devices, "device") + " signed in; the first to write takes the writing slot" : "no device signed in"))));
+      var q = live.queues || {};
+      var waiting = (q.hotlineHeld || 0) + (q.requests || 0) + (q.clarifications || 0);
+      bits.push(waiting ? waiting + " waiting for you" : "nothing waiting");
+      return { side: side, name: fshape.sideName(s, side), text: bits.join(" · "), warn: !!waiting || (w && !w.connected) || (!w && live.mode !== "any" && core.isTurnStage(s.stage)) };
+    }
+
+    function strip(ctx, s) {
+      var t = s.timer || {};
+      var settings = s.settings || {};
+      var lines = groupSides(s).map(function (k) { return sideLine(s, k); });
+      var sim = Object.keys(fshape.sides(s)).filter(function (k) { return fshape.sides(s)[k].kind === "simulated"; });
+      var provider = fshape.provider(s);
+      core.renderIfChanged(ctx, "strip", [s.label, s.id, fshape.scenarioLabel(s), s.scenario && s.scenario.status, s.condition, s.mode, provider, !!settings.rehearsal, s.status, s.stage,
+        [t.turnMinutes, !!t.running, !!t.paused, t.endsAt, !!(t.expired || t.expiredAt)], lines, sim], function (node) {
+        var status = core.partStatus(ctx, "strip");
+        var inTurn = core.isTurnStage(s.stage) && s.status !== "closed";
+        function act(action, body, done) {
+          api("POST", sessionPath(s) + "/timer", Object.assign({ action: action }, body || {})).then(function () { status.textContent = done; core.releaseView(ctx, "strip"); core.pollNow(true); }, function (err) { status.textContent = "Timer: " + err.message; });
+        }
+        var clockButtons = [];
+        if (inTurn && !t.endsAt) { var start = el("button", { type: "button", class: "btn btn-small" }, "Start the clock"); start.addEventListener("click", function () { act("start", { minutes: t.turnMinutes || 15 }, "Timer started."); }); clockButtons.push(start); }
+        if (inTurn && (t.paused || (t.running && !t.expiredAt))) { var pause = el("button", { type: "button", class: "btn btn-small", id: "runPause" }, t.paused ? "Resume" : "Pause"); pause.addEventListener("click", function () { act(t.paused ? "resume" : "pause", null, t.paused ? "Timer resumed." : "Timer paused."); }); clockButtons.push(pause); }
+        if (inTurn && t.endsAt) { var ext = el("button", { type: "button", class: "btn btn-small", id: "runExtend" }, "Add 5 minutes"); ext.addEventListener("click", function () { act("extend", { minutes: 5 }, "Timer extended by 5 minutes for both sides."); }); clockButtons.push(ext); }
+        ctx.runClock = el("strong", { class: "mono", id: "runClock" }, core.timerLeftText(t));
+        UI.append(node, [
+          el("div", { class: "run-strip-head" }, [
+            el("h1", { id: "runTitle" }, s.label || s.id),
+            el("div", { class: "actions run-badges" }, [
+              el("span", { class: "badge is-teal" }, fshape.scenarioLabel(s)),
+              s.scenario && s.scenario.status === "draft" ? el("span", { class: "badge is-red" }, "DRAFT content") : null,
+              el("span", { class: "badge is-amber" }, "Condition " + (s.condition || "?")),
+              el("span", { class: "badge" }, (s.mode || "duel") + " mode"),
+              provider === "mock" ? el("span", { class: "badge is-red" }, "MOCK PROVIDER") : null,
+              settings.rehearsal ? el("span", { class: "badge is-red" }, "Rehearsal") : null,
+              s.status === "closed" ? el("span", { class: "badge is-red" }, "Closed") : null
+            ])
+          ]),
+          el("div", { class: "run-strip-clock" }, [
+            el("p", null, ["Stage: ", el("strong", { id: "runStage" }, core.stageName(s.stage)), inTurn ? " · Turn clock: " : "", inTurn ? ctx.runClock : null]),
+            clockButtons.length ? el("div", { class: "actions" }, clockButtons) : null
+          ]),
+          el("ul", { class: "run-sides" }, lines.map(function (l) { return el("li", { "data-side": l.side, class: l.warn ? "is-warn" : null }, [el("strong", null, l.name + ": "), l.text]); }).concat(sim.map(function (k) {
+            return el("li", { "data-side": k }, [el("strong", null, fshape.sideName(s, k) + ": "), "played by the simulated adversary"]);
+          }))),
+          status
+        ]);
+      });
+    }
+
+    // ---------------------------------------------------------------- the next action
+
+    function nextAction(ctx, s) {
+      var R = ctx.run;
+      var plan = nextPlan(s);
+      var data = Object.assign({}, plan);
+      var line = core.partStatus(ctx, "next");
+      // Review fixes (R7): "Stage is now X." is shown until the second refresh after the move, then cleared.
+      if (R.movedShown) { R.movedShown -= 1; if (!R.movedShown && /^Stage is now /.test(line.textContent)) line.textContent = ""; }
+      // Review fixes (R4): a confirmation drawn for a stage another console has since left is closed, and
+      // the line says why, so Control is never asked to confirm a move the page no longer shows.
+      var open = ctx.parts.next.querySelector(".confirm-text");
+      if (open && R.nextDrawnFor && R.nextDrawnFor !== s.stage + "|" + s.status) {
+        var cancel = Array.prototype.filter.call(open.parentNode.querySelectorAll("button"), function (b) { return b.textContent === "Cancel"; })[0];
+        if (cancel) {
+          cancel.click();
+          line.textContent = "The stage was changed on another console: it is now " + core.stageName(s.stage) + ". Nothing was done here.";
+          R.keepNextStatus = "refused";
+        }
+      }
+      core.renderIfChanged(ctx, "next", [data, s.stage, s.status], function (node) {
+        var status = core.partStatus(ctx, "next");
+        var drawnStage = s.stage;
+        R.nextDrawnFor = s.stage + "|" + s.status;
+        var button;
+        if (plan.kind === "advance") {
+          button = UI.confirmButton(plan.label, plan.question, function () { go(); }, { class: "btn-primary btn-next", yesLabel: plan.yesLabel || null });
+          button.querySelector("button").id = "nextAction";
+        } else if (plan.kind === "close") {
+          button = UI.confirmButton(plan.label, plan.question, function () {
+            api("POST", sessionPath(s) + "/close", {}).then(function () { status.textContent = "Session closed."; core.releaseView(ctx, "close"); core.pollNow(true); }, function (err) { status.textContent = "Could not close: " + err.message; });
+          }, { class: "btn-danger btn-next", yesLabel: "Close the session" });
+          button.querySelector("button").id = "nextAction";
+        } else if (plan.kind === "jump") {
+          button = el("button", { type: "button", class: "btn btn-primary btn-next", id: "nextAction" }, plan.label);
+          button.addEventListener("click", function () { ctx.run.jump(plan.card); });
+        } else if (plan.kind === "card") {
+          button = el("button", { type: "button", class: "btn btn-primary btn-next", id: "nextAction", disabled: !!plan.disabled }, plan.label);
+          button.addEventListener("click", function () {
+            // The card's own button, so its confirmation, warnings and override are the ones it always had.
+            var own = Array.prototype.filter.call(ctx.parts[plan.card].querySelectorAll("button"), function (b) { return plan.buttons.indexOf(b.textContent) >= 0 && !b.disabled; })[0];
+            if (!own) { status.textContent = "Use the " + (TITLES[plan.card] || plan.card) + " card below."; ctx.run.jump(plan.card); return; }
+            own.click();
+          });
+        }
+        function go() {
+          status.textContent = "";
+          core.stageAdvance(ctx, s, { to: plan.to, from: drawnStage, status: status, viewKey: "next", openOverride: !!plan.openOverride,
+            done: function () { ctx.run.keepNextStatus = "moved"; UI.announce("Stage is now " + core.stageName(plan.to) + "."); },
+            // Review fixes (R4): the refusal's own line is kept when the next action changes with the stage.
+            stageChanged: function () { ctx.run.keepNextStatus = "refused"; },
+            anywayLabel: "Go anyway (recorded as an override)", anywayQuestion: "Go to " + core.stageName(plan.to) + " anyway?", anywayYes: "Go anyway" });
+        }
+        UI.append(node, [
+          el("p", { class: "kicker" }, "Next"),
+          el("div", { class: "actions" }, [button || null]),
+          plan.text ? el("p", { class: "run-next-text", id: "nextText" }, plan.text) : null,
+          status
+        ]);
+        // When the next action changes (a card below was used, or another console moved the session on)
+        // and it has scrolled out of sight above, bring it back into view. The focus stays where it is.
+        var changed = ctx.run.lastNextLabel !== undefined && ctx.run.lastNextLabel !== plan.label;
+        ctx.run.lastNextLabel = plan.label;
+        // A line about the last action no longer applies once the next action has changed.
+        if (changed && !ctx.run.keepNextStatus) status.textContent = "";
+        if (ctx.run.keepNextStatus === "moved") ctx.run.movedShown = 2;
+        ctx.run.keepNextStatus = false;
+        if (changed && ctx.run.view === "run") setTimeout(function () { if (node.getBoundingClientRect().top < 0) ctx.parts.strip.scrollIntoView({ block: "start" }); }, 0);
+      });
+    }
+
+    // ---------------------------------------------------------------- "Needs you"
+
+    function needs(ctx, s, ai) {
+      var items = s.status === "closed" ? [] : needsItems(s, ai);
+      ctx.parts.needs.hidden = !items.length;
+      core.renderIfChanged(ctx, "needs", [items], function (node) {
+        if (!items.length) return;
+        var status = core.partStatus(ctx, "needs");
+        node.appendChild(el("h2", { class: "section-head", id: "needsHead" }, "Needs you (" + items.length + ")"));
+        node.appendChild(el("ul", { class: "run-needs-list" }, items.map(function (i) {
+          var go = el("button", { type: "button", class: "btn btn-small" }, i.button);
+          go.addEventListener("click", function () { ctx.run.jump(i.part, i.selector); });
+          var extend = null;
+          if (i.extend) {
+            extend = UI.confirmButton("Give " + fshape.sideName(s, i.extend) + " 5 more minutes", "Give " + fshape.sideName(s, i.extend) + " five more minutes on its clock? Logged as a clock change; Restore the last change (Timer) undoes it.", function () {
+              api("POST", sessionPath(s) + "/timer", { action: "extend", minutes: 5, side: i.extend }).then(function () { status.textContent = "Timer extended for " + fshape.sideName(s, i.extend) + "."; core.releaseView(ctx, "needs"); core.pollNow(true); }, function (err) { status.textContent = "Timer: " + err.message; });
+            }, { class: "btn-small btn-quiet" });
+          }
+          return el("li", { "data-need": i.key }, [el("span", null, i.text), " ", go, extend ? " " : null, extend]);
+        })));
+        node.appendChild(status);
+      });
+    }
+
+    // ---------------------------------------------------------------- Records: earlier turns, observers' notes
+
+    function earlier(ctx, s) {
+      var turn = core.turnOfStage(s.stage);
+      var turns = turn ? core.turnNumbers(s).filter(function (n) { return n < turn; }) : [];
+      var sideKeys = Object.keys(fshape.sides(s));
+      core.renderIfChanged(ctx, "earlier", [turns, s.drafts, s.assessments, s.submissions, s.dissents, s.statements], function (node) {
+        if (!turns.length) { node.appendChild(el("p", { class: "muted" }, turn ? "No earlier turn yet." : "Every turn is shown in Live drafts, above.")); return; }
+        turns.slice().reverse().forEach(function (tn) {
+          var cols = el("div", { class: "side-cols" }, sideKeys.map(function (side) {
+            return el("div", { class: "card" }, [el("h3", null, fshape.sideName(s, side))].concat(core.draftTurnNodes(s, side, tn)));
+          }));
+          node.appendChild(el("details", { class: "earlier-turn", "data-turn": String(tn) }, [el("summary", null, "Turn " + tn), cols]));
+        });
+      });
+    }
+
+    function notesNote(ctx) {
+      core.renderIfChanged(ctx, "notesNote", [1], function (node) {
+        var go = el("button", { type: "button", class: "btn btn-small btn-quiet" }, "Go to Exports");
+        go.addEventListener("click", function () { ctx.run.jump("exports"); });
+        UI.append(node, [el("p", { class: "muted" }, "Observers' notes are kept on the server and downloaded as the Observer notes CSV, or with Download all, under Export and close."), el("div", { class: "actions" }, [go])]);
+      });
+    }
+
+    // The counts on the tabs: what waits under Messages and The system.
+    function tabCounts(R, s, ai) {
+      var items = (s.queue && s.queue.items) || [];
+      var msgs = s.status === "closed" ? 0 : items.filter(function (i) { return i.type === "request" || (i.type === "hotline" && i.status === "held"); }).length;
+      var sys = s.status === "closed" ? [] : needsItems(s, ai).filter(function (i) { return ["ai", "adversary", "fallbacks", "live"].indexOf(i.part) >= 0; });
+      R.tabButtons.messages.textContent = "Messages" + (msgs ? " (" + msgs + ")" : "");
+      R.tabButtons.system.textContent = "The system" + (sys.length ? " (" + sys.length + ")" : "");
+    }
+
+    // nextPlan, stagePlan and sideLine are also read by lab-server/test/console-run.test.js.
+    var api_ = { build: build, nextPlan: nextPlan, stagePlan: stagePlan, sideLine: sideLine };
+    return api_;
+  };
+  window.LabRunView.MAP = MAP;
+})();

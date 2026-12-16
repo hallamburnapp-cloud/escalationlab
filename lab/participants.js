@@ -54,17 +54,22 @@
 
     // The side's brief as its team reopens it: what it knows, thinks it knows and may do, its objectives
     // and red lines (the side's alone), and the shared relationship baseline and stakes.
-    function briefView(me) {
+    // Reading load (16 December 2026): these are the essentials, with the rest of the shared context
+    // that is read first (background.context); what the scenario keeps behind More detail is in one
+    // fold at the end, closed by default, and its opening is logged (who: "team" or "phone").
+    function briefView(me, who) {
       var brief = shape.brief(me);
       var bg = shape.background(me);
       return el("div", { class: "material-body" }, [
         bg.baseline ? el("div", { class: "prose" }, UI.paras(bg.baseline)) : null,
         bg.stakes ? el("div", { class: "prose" }, UI.paras(bg.stakes)) : null,
+        bg.context && bg.context.length ? el("div", { class: "prose shared-context" }, UI.list(bg.context, false, "plain")) : null,
         box("Your objectives", brief.objectives),
         box("Your red lines", brief.red_lines),
         box("What you know", brief.know),
         box("What you think you know", brief.estimate),
-        box("Prepared options", brief.options)
+        box("Prepared options", brief.options),
+        core.briefDetail(me, { where: "bar", onOpen: function () { core.logDetail(who === "phone" ? "phone" : "team", "brief_detail_opened"); } })
       ]);
     }
 
@@ -96,10 +101,10 @@
       var node = el("div", { class: "materials" }, [buttons, panel]);
       var cur = null, who = "team", open = null, lastButtons = null, lastBody = null;
       var defs = {
-        card: { type: "card_opened", label: function (me) { var c = shape.content(me).card; return (c && (c.button || c.title)) || ""; }, has: function (me) { return !!shape.content(me).card; }, title: function (me) { return shape.content(me).card.title || ""; }, body: function (me) { return core.cardView(Object.assign({}, shape.content(me).card, { title: null })); }, data: function (me) { return shape.content(me).card; } },
+        card: { type: "card_opened", label: function (me) { var c = shape.content(me).card; return (c && (c.button || c.title)) || ""; }, has: function (me) { return !!shape.content(me).card; }, title: function (me) { return shape.content(me).card.title || ""; }, body: function (me) { return core.cardView(Object.assign({}, shape.content(me).card, { title: null }), { onDetail: function () { core.logDetail(who === "phone" ? "phone" : "team", "card_detail_opened"); } }); }, data: function (me) { return shape.content(me).card; } },
         // WP5 review fixes: the brief's button comes with the onboarding screen (setting onboarding; a
         // session stored before WP5 has neither, so its screens and its log stay as they were).
-        brief: { type: "brief_opened", label: function () { return "Your brief"; }, has: function (me) { return !!shape.content(me).brief && !!me.onboarding; }, title: function () { return "Your brief"; }, body: briefView, data: function (me) { return [shape.brief(me), shape.background(me).baseline, shape.background(me).stakes]; } },
+        brief: { type: "brief_opened", label: function () { return "Your brief"; }, has: function (me) { return !!shape.content(me).brief && !!me.onboarding; }, title: function () { return "Your brief"; }, body: function (me) { return briefView(me, who); }, data: function (me) { var bg = shape.background(me); return [shape.brief(me), bg.baseline, bg.stakes, bg.context, bg.detail]; } },
         onboarding: { type: "onboarding_viewed", label: function (me) { return me.onboarding.title || "Before you begin"; }, has: function (me) { return !!me.onboarding; }, title: function (me) { return me.onboarding.title || "Before you begin"; }, body: function (me) { return onboardingView(me.onboarding); }, data: function (me) { return me.onboarding; } }
       };
       var order = ["card", "brief", "onboarding"];
@@ -338,21 +343,28 @@
     }
 
     // One rerun beside the original assessment, each clearly labelled.
+    // Rules and system (16 December 2026, A8): where the figures of a rerun are the leading pathway's
+    // probability (the server sends the pathway's label and the figure as given), both columns name
+    // that pathway, so a pathway's probability is never set beside the assessment's confidence.
     function rerunResult(panel, r) {
       var intel = panel && panel.intel ? panel.intel : null;
-      var given = intel ? pct(intel.confidence) : null;
-      return el("div", { class: "rerun-result", "data-item": r.item }, [
-        el("div", { class: "rerun-col" }, [
-          el("p", { class: "tag" }, "The assessment as given"),
-          given !== null ? el("p", { class: "rerun-figure mono" }, "Confidence " + given + "%") : null,
+      var named = typeof r.label === "string" && r.label && typeof r.given === "number";
+      var given = named ? pct(r.given) : (intel ? pct(intel.confidence) : null);
+      // The pathway's label on a line of its own above its figure; a confidence reads "Confidence N%".
+      function figure(value) {
+        if (value === null) return null;
+        return named ? [el("p", { class: "small rerun-pathway" }, r.label), el("p", { class: "rerun-figure mono" }, value + "%")] : [el("p", { class: "rerun-figure mono" }, "Confidence " + value + "%")];
+      }
+      return el("div", { class: "rerun-result", "data-item": r.item, "data-figure": named ? "leading_pathway" : "confidence" }, [
+        el("div", { class: "rerun-col" }, [el("p", { class: "tag" }, "The assessment as given")].concat(figure(given) || [], [
           intel && intel.headline ? el("p", null, intel.headline) : null
-        ]),
+        ])),
         el("div", { class: "rerun-col is-without" }, [
           el("p", { class: "tag" }, "The assessment without this item"),
-          el("p", { class: "faint rerun-item" }, "Without: " + itemText(panel, r.item)),
-          pct(r.confidence) !== null ? el("p", { class: "rerun-figure mono" }, "Confidence " + pct(r.confidence) + "%") : null,
+          el("p", { class: "faint rerun-item" }, "Without: " + itemText(panel, r.item))
+        ].concat(figure(pct(r.confidence)) || [], [
           r.conclusion ? UI.paras(r.conclusion) : null
-        ])
+        ]))
       ]);
     }
 
@@ -431,7 +443,8 @@
           node.appendChild(disclosure("situation", "Situation", [core.situationView(t)], !t.panel && !t.analysts, opened));
           var assessment = [];
           if (t.panel && typeof t.panel === "object" && t.panel.source !== "not_available") {
-            assessment.push(core.panelView(me, n, t.panel, { readOnly: true, rerun: { turn: n, reruns: t.reruns || [], can: false } }));
+            // Reading load: a follower opens an evidence item's full text for itself (me.seat: a phone).
+            assessment.push(core.panelView(me, n, t.panel, { readOnly: true, who: me.seat ? "phone" : "team", rerun: { turn: n, reruns: t.reruns || [], can: false } }));
           } else if (t.analysts) {
             assessment.push(el("div", { class: "card" }, [el("h3", null, "Analysts' note"), UI.paras(t.analysts)]));
           }
@@ -451,7 +464,7 @@
             }))], false, opened));
           }
           if (sub && sub.record) {
-            node.appendChild(disclosure("decision", "Your team's decision", [core.recordView(me, sub.record, { statement: sub.statementDeclined ? "No public statement (the group chose to make none)." : (sub.statement || "") })], true, opened));
+            node.appendChild(disclosure("decision", "Your team's decision", [core.recordView(me, sub.record, { statement: sub.statementDeclined ? "No public statement (the group chose to make none)." : (sub.statement || ""), tone: sub.statement ? sub.statementTone || null : null })], true, opened));
           } else if (step && step.step === "commit") {
             node.appendChild(el("p", { class: "faint" }, "Your team is deciding. The decision appears here once it is submitted."));
           }

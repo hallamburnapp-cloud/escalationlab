@@ -406,6 +406,9 @@ input[type="number"].range-number, input[type="number"].pct-input {
 .pathways { display: grid; gap: 4px; }
 .pathways .pathway { display: grid; grid-template-columns: 1fr auto; gap: 4px 12px; align-items: baseline; padding: 6px 0; border-bottom: 1px solid var(--line); font-size: var(--text-sm); }
 .pathways .pathway:last-child { border-bottom: 0; }
+/* Reading load (16 December 2026): on a phone of 390 px a de-escalatory pathway's figures (with its window of
+   effectiveness) are wider than the card; they wrap under the label there instead of widening the page. */
+@media (max-width: 420px) { .pathways .pathway { grid-template-columns: minmax(0, 1fr); } .pathways .pathway-figures { white-space: normal; } }
 .pathways .pathway-figures { font-family: var(--font-mono); font-size: 0.74rem; color: var(--text-muted); white-space: nowrap; }
 
 details { border: 1px solid var(--line); border-radius: var(--radius-sm); padding: 0; }
@@ -414,6 +417,18 @@ details > summary::-webkit-details-marker { display: none; }
 details > summary::before { content: "+ "; }
 details[open] > summary::before { content: "− "; }
 details > .details-body { padding: 4px 12px 12px; display: grid; gap: var(--space-2); }
+
+/* Reading load (16 December 2026): a fold, closed by default: the brief's and the card's More detail,
+   the full text behind an evidence item, the rest of a note. Quiet, so the essentials above it lead. */
+.more-detail { min-width: 0; }
+.more-detail > .details-body { gap: var(--space-3); }
+.evidence-detail, .note-detail { border: 0; margin-top: 2px; }
+.evidence-detail > summary, .note-detail > summary { padding: 4px 0; }
+.evidence-detail > .details-body, .note-detail > .details-body { padding: 0 0 6px; color: var(--text-muted); }
+.shared-context { color: var(--text); }
+/* The link under the step bar to the step's action when it is below the first screen. */
+.step-skip { display: inline-block; justify-self: start; font-size: var(--text-sm); color: var(--amber-hi); text-decoration: underline; text-underline-offset: 3px; }
+.step-skip[hidden] { display: none; }
 
 /* WP2b: the recommendation and the evidence list of a panel; the reasoning's "being prepared" note */
 .panel-extra { display: grid; gap: var(--space-2); padding-top: var(--space-3); border-top: 1px solid var(--line); }
@@ -674,6 +689,11 @@ h1[tabindex="-1"]:focus { outline: none; }   /* focus is moved to the heading fo
 .rung-picker .choice { align-items: baseline; }
 .rung-picker .rung-n { font-family: var(--font-mono); font-size: 0.8rem; color: var(--text-muted); min-width: 1.4ch; }
 .rung-note { margin: 0; font-size: var(--text-sm); color: var(--text-muted); }
+/* Team screen (B1): the line a covert rung carries, under its label. */
+.rung-picker .rung-text { min-width: 0; }
+.rung-covert { display: block; font-size: var(--text-sm); color: var(--text-muted); }
+/* Team screen (B2): the statement's tone, asked with the statement. */
+.statement-tone { margin-top: var(--space-3); }
 .rung-note.is-custom { color: var(--amber); }
 .levers-list { display: grid; gap: var(--space-3); min-width: 0; }
 .authority-line { margin: 0; }
@@ -810,3 +830,43 @@ body.projector-page h1 { font-size: clamp(1.8rem, 1.2rem + 1.6vw, 3rem); }
 
 /* Release review fixes (R-13): a section the projector scrolls to stops below the sticky top bar. */
 .proj-turn, .proj-claims { scroll-margin-top: 5rem; }
+
+/* Console simplification (16 December 2026): the Run view of the session page (lab/console-run.js). */
+.view-switch { gap: 8px; }
+.view-switch .view-hint { flex: 1 1 18rem; min-width: 0; }
+.view-switch .btn[aria-pressed="true"] { cursor: default; }
+.console-run, .console-all { min-width: 0; }
+.run-strip { gap: var(--space-2); padding: var(--space-4); }
+.run-strip-head { display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: baseline; }
+.run-strip-head h1 { font-size: var(--text-lg); margin: 0; }
+.run-strip-clock { display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: center; }
+.run-strip-clock p { margin: 0; }
+.run-sides { list-style: none; display: grid; gap: 2px; padding: 0; margin: 0; font-size: var(--text-sm); }
+.run-sides li { overflow-wrap: anywhere; }
+.run-sides li.is-warn { color: var(--amber-hi); }
+.run-next { border-left: 3px solid var(--amber); gap: var(--space-2); padding: var(--space-4); }
+.run-next .btn-next { font-size: 0.8rem; min-height: 46px; padding: 10px 20px; }
+.run-next-text { margin: 0; max-width: 80ch; }
+.run-inplace { border-left: 3px solid var(--amber-dim); padding-left: var(--space-3); }
+.run-needs { border-left: 3px solid var(--red); gap: var(--space-2); padding: var(--space-4); }
+.run-needs .section-head { margin-top: 0; color: var(--red); }
+.run-needs-list { list-style: none; display: grid; gap: 6px; padding: 0; margin: 0; }
+.run-needs-list li { overflow-wrap: anywhere; }
+.run-tabs { display: flex; flex-wrap: wrap; gap: 4px; border-bottom: 1px solid var(--line-strong); padding-bottom: 4px; }
+.run-tab { background: transparent; border: 1px solid var(--line); border-radius: var(--radius-sm); color: var(--text-muted); font: inherit; font-family: var(--font-mono); font-size: 0.72rem; letter-spacing: 0.1em; text-transform: uppercase; padding: 8px 12px; min-height: 38px; cursor: pointer; }
+.run-tab:hover { color: var(--text); border-color: var(--line-strong); }
+.run-tab[aria-selected="true"] { background: var(--panel-raised); color: var(--amber); border-color: var(--amber-dim); }
+.run-panels { margin-top: var(--space-4); }
+.run-panel { min-width: 0; }
+.run-fold > .screen, .run-settings-fold > .screen { padding: 4px 12px 12px; }
+.run-pointer { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; }
+.settings-groups { gap: var(--space-4); }
+.settings-group { display: grid; gap: var(--space-2); }
+.settings-group > h3 { border-bottom: 1px solid var(--line); padding-bottom: 4px; }
+.section-head[tabindex="-1"]:focus { outline: none; }
+.section-head, .run-strip, .run-needs, .run-next { scroll-margin-top: 5.5rem; }
+.earlier-turn > .side-cols { padding: 4px 12px 12px; }
+/* The New session and New run forms' groups (console simplification). */
+.form-group > h2 { margin: 0; }
+.form-group .form-note { margin: 0; }
+@media (max-width: 600px) { .run-tab { padding: 6px 8px; font-size: 0.66rem; } .run-next .btn-next { width: 100%; } }

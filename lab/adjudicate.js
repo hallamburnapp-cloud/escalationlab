@@ -84,7 +84,7 @@
           box.addEventListener("change", function () { chosen[e.id] = box.checked; });
           // An event already delivered (from the library, by itself or at the turn's opening) is not offered again.
           if (published || e.delivered) box.disabled = true;
-          var texts = Object.keys(e.to || {}).map(function (side) { return el("p", { class: "small" }, [el("strong", null, fshape.sideName(s, side) + ": "), String(e.to[side] || "")]); });
+          var texts = Object.keys(e.to || {}).map(function (side) { return el("p", { class: "small" }, [el("strong", null, fshape.sideName(s, side) + ": "), String(e.to[side] || ""), e.detail && e.detail[side] ? el("span", { class: "faint event-detail" }, " More detail (behind the note's fold): " + e.detail[side]) : null]); });
           var turnOpen = s.stage === "turn" + turn && s.status !== "closed";
           var send = UI.confirmButton("Send now", "Send “" + (e.label || e.id) + "” to " + Object.keys(e.to || {}).map(function (k) { return fshape.sideName(s, k); }).join(" and ") + " now, as an inject? Logged as inject_sent.", function () {
             api("POST", sessionPath(s) + "/inject", { event: e.id }).then(function () { status.textContent = "Sent: " + (e.label || e.id) + "."; core.releaseView(ctx, "adjudication"); core.pollNow(true); }, function (err) { status.textContent = "Could not send it: " + err.message; });
@@ -104,7 +104,7 @@
         if (nextScheduled.length) {
           var nextLib = el("div", { class: "adj-next-events" }, [el("h3", null, "Delivered by themselves in Turn " + nextScheduled[0].turn), el("p", { class: "muted small" }, "Withhold one that should not reach the teams; it can still be sent from the library in that turn.")]);
           nextScheduled.forEach(function (e) {
-            var texts = Object.keys(e.to || {}).map(function (side) { return el("p", { class: "small" }, [el("strong", null, fshape.sideName(s, side) + ": "), String(e.to[side] || "")]); });
+            var texts = Object.keys(e.to || {}).map(function (side) { return el("p", { class: "small" }, [el("strong", null, fshape.sideName(s, side) + ": "), String(e.to[side] || ""), e.detail && e.detail[side] ? el("span", { class: "faint event-detail" }, " More detail (behind the note's fold): " + e.detail[side]) : null]); });
             nextLib.appendChild(el("div", { class: "adj-event", "data-event": e.id }, [
               el("p", null, [el("strong", null, e.label || e.id), " ", el("span", { class: "badge" }, KIND_LABELS[e.kind] || e.kind), el("span", { class: "faint" }, " · at " + e.at_s + " s" + (e.withheld ? " · withheld by Control" : "") + (e.delivered ? " · delivered" : ""))]),
               el("div", null, texts),
@@ -234,7 +234,10 @@
           return el("li", { "data-lever": l.lever }, [el("span", null, [el("strong", null, leverLabel(l.lever) + ": "), String(l.value || "—")]), l.observable ? el("span", { class: "faint" }, (l.detected ? "Detected (marked by Control). " : "") + "Seen by the other side: " + l.line) : el("span", null, [el("span", { class: "badge" }, l.covert ? "Covert" : "Not observable"), " the other side does not see it"])]);
         })));
         if (v.covert) card.appendChild(covertBlock(ctx, s, adj, side, v, published, status));
-        card.appendChild(el("p", { class: "small" }, v.statement ? ["Public statement: “", v.statement, "”"] : (v.statementDeclined ? "No public statement (chosen)." : "No public statement yet.")));
+        // Team screen (B2): with the tone the statement was sent with, where the session asks it there.
+        var toneOptions = (((s.levers || {}).decision || {}).statement_tone || {}).options || [];
+        var toneLabel = v.statementTone ? ((toneOptions.filter(function (o) { return o.value === v.statementTone; })[0] || {}).label || v.statementTone) : null;
+        card.appendChild(el("p", { class: "small adj-statement" }, v.statement ? ["Public statement" + (toneLabel ? " (tone: " + toneLabel + ")" : "") + ": “", v.statement, "”"] : (v.statementDeclined ? "No public statement (chosen)." : "No public statement yet.")));
         if (rec.conditional && (rec.conditional.if || rec.conditional.then)) card.appendChild(el("p", { class: "small" }, "Only if: " + (rec.conditional.if || "—") + " · Then: " + (rec.conditional.then || "—")));
         if (rec.main_reason) card.appendChild(el("p", { class: "small" }, "Main reason: " + rec.main_reason + (rec.main_reason_text ? " (" + rec.main_reason_text + ")" : "")));
       }
@@ -397,7 +400,13 @@
           var l = adj.loop[side];
           if (!l) return;
           var delta = typeof l.delta === "number" ? (l.delta > 0 ? "+" : "") + l.delta : "";
-          wrap.appendChild(el("p", { class: "small", "data-side": side }, [el("strong", null, fshape.sideName(s, side) + ": "), (l.from !== undefined ? "confidence " + l.from + "% → " + l.to + "% (" + delta + ")" : "no system figure"), (l.inputs || []).length ? " · " + l.inputs.map(function (i) { return (i.who === "own" ? "own " : "other ") + (i.lever ? i.lever.replace(/_/g, " ") + " " + i.direction : (i.direction || "")) + " " + (i.delta > 0 ? "+" : "") + i.delta; }).join("; ") : ""]));
+          // Rules and system (16 December 2026, A8 and A3): the quantity the loop moves for this side (the
+          // leading pathway's probability where the scenario says so), from its authored base, and
+          // "unchanged" where the team will be served the figure it has now.
+          // Review fixes (16 December 2026): named by its pathway once another pathway will read higher.
+          var what = l.target === "leading_pathway" ? (l.overtaken ? "probability of the pathway the figure follows" + (l.label ? " (“" + l.label + "”; no longer the highest reading)" : " (no longer the highest reading)") : "leading pathway’s probability") : "confidence";
+          var served = typeof l.previous === "number" ? " · the team is served " + l.previous + "% now" + (l.unchanged ? ", so the figure will be unchanged" : "") : "";
+          wrap.appendChild(el("p", { class: "small", "data-side": side, "data-target": l.target || "confidence", "data-overtaken": l.overtaken ? "1" : "0" }, [el("strong", null, fshape.sideName(s, side) + ": "), (l.from !== undefined ? what + " " + l.from + "% → " + l.to + "% (" + delta + ", from the authored base)" + served : "no system figure"), (l.inputs || []).length ? " · " + l.inputs.map(function (i) { return (i.who === "own" ? "own " : "other ") + (i.lever ? i.lever.replace(/_/g, " ") + " " + i.direction : (i.direction || "")) + " " + (i.delta > 0 ? "+" : "") + i.delta; }).join("; ") : ""]));
         });
         return wrap;
       }
@@ -516,9 +525,17 @@
         el("p", null, [el("strong", null, fshape.sideName(s, item.side)), " · " + (REQUEST_LABELS[item.kind] || item.kind) + (item.turn ? " · Turn " + item.turn : "") + " · asked " + clock(item.t)]),
         el("p", { class: "queue-question" }, ["“", String(item.text || ""), "”"])
       ];
+      // Rules and system (16 December 2026; setting rfi_scope): which rule the suggestion was made under.
+      // "released" (a new session): only turns whose report-back is out to the asking side, never the
+      // turn in play. "in_play" (a session stored before): also the turn in play once the asking side has
+      // completed it.
+      var scope = item.suggestion && item.suggestion.scope ? item.suggestion.scope : null;
+      var scopeLine = !scope ? null : el("p", { class: "small faint", "data-suggestion-scope": scope }, scope === "released"
+        ? "Scope: released turns only. Nothing of the turn in play is offered, whatever " + fshape.sideName(s, item.side) + " has submitted (moves stay simultaneous)."
+        : "Scope: released turns, and the turn in play once " + fshape.sideName(s, item.side) + " has completed it (this session's rule, kept from before 16 December 2026).");
       // Release review fixes (R-08): with nothing of the other side released yet the server offers no text.
       if (item.suggestion && !item.suggestion.text) {
-        parts.push(el("div", { class: "card is-quiet" }, [el("p", { class: "small", "data-suggestion-turn": "" }, "No move of " + fshape.sideName(s, item.suggestion.other) + " has been released yet: answer from the prepared answers or the materials.")]));
+        parts.push(el("div", { class: "card is-quiet" }, [el("p", { class: "small", "data-suggestion-turn": "" }, "No move of " + fshape.sideName(s, item.suggestion.other) + " has been released yet: answer from the prepared answers or the materials."), scopeLine]));
       } else if (item.suggestion) {
         var use = el("button", { type: "button", class: "btn btn-small" }, "Use the suggested answer");
         use.addEventListener("click", function () { fill(item.suggestion.text, null); });
@@ -526,7 +543,7 @@
         // side (else it is the turn in play, which the asking side has already committed for).
         var sg = item.suggestion;
         var from = sg.observedTurn ? " (its Turn " + sg.observedTurn + " posture, " + (sg.released ? "as released to " + fshape.sideName(s, item.side) : "this turn's commit: " + fshape.sideName(s, item.side) + " has committed and sent or declined its statement for the turn, the report-back is not out") + ")" : " (nothing of it has been released to " + fshape.sideName(s, item.side) + " yet)";
-        parts.push(el("div", { class: "card is-quiet" }, [el("p", { class: "small", "data-suggestion-turn": sg.observedTurn || "" }, "Suggested answer, from the other side's observable state" + from + ":"), el("p", null, sg.text), el("div", { class: "actions" }, [use])]));
+        parts.push(el("div", { class: "card is-quiet" }, [el("p", { class: "small", "data-suggestion-turn": sg.observedTurn || "" }, "Suggested answer, from the other side's observable state" + from + ":"), el("p", null, sg.text), scopeLine, el("div", { class: "actions" }, [use])]));
       }
       if ((item.prepared || []).length) {
         parts.push(el("p", { class: "small" }, "Prepared answers (best match first):"));

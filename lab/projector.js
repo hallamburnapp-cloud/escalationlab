@@ -12,7 +12,7 @@
 //
 // The payload (lab-server/lib/reveal.js revealView): { stage, scenario { title, shortTitle }, sides
 // { side: { name, hasSystem, kind } }, sections [{ id, released }], timeline { turn: { sides { side:
-// { assessment { headline, confidence, recommendation? }, shift { source, from, to, line? },
+// { assessment { headline, confidence, recommendation? }, shift { source, from, to, target?, label?, unchanged?, line? },
 // questions [{ text, at }], committed { rung?, rungLabel?, custom?, levers, statement, declined?,
 // mainReason, mainReasonLabel?, mainReasonText?, commitSource }, reportBack { statement, declined?,
 // observables [], hotline [], narrative?, events? [{ text }] }, hotline [{ text, kind, at, delivered,
@@ -79,16 +79,24 @@
         var sh = v.shift;
         var startAt = typeof sh.previous === "number" ? sh.previous : sh.from;
         var notes = [];
-        if (startAt !== sh.from) notes.push("The loop moved its authored figure, " + pct(sh.from) + "%.");
+        if (startAt !== sh.from) notes.push(sh.unchanged ? "The turn's authored figure was " + pct(sh.from) + "%; the moves brought it to the figure last shown." : "The loop moved its authored figure, " + pct(sh.from) + "%.");
         if (sh.source === "loop") {
           var sum = (sh.inputs || []).reduce(function (a, i) { return a + (typeof i.delta === "number" ? i.delta : 0); }, 0);
           var applied = typeof sh.clamped === "number" ? sh.clamped : sum;
           if (typeof sh.clamped === "number") notes.push("The moves came to " + (sum > 0 ? "+" : "") + sum + " points, limited to " + (applied > 0 ? "+" : "") + applied + ".");
           if (typeof sh.from === "number" && typeof sh.to === "number" && sh.from + applied !== sh.to) notes.push("The figure was held at its " + (sh.from + applied > sh.to ? "ceiling" : "floor") + ", " + pct(sh.to) + "%.");
         }
-        col.appendChild(el("div", { class: "proj-block" }, [
-          el("h4", null, "Why the figure moved"),
-          el("p", { class: "proj-figure" }, "Confidence " + pct(startAt) + "% to " + pct(sh.to) + "%"),
+        // Rules and system (16 December 2026, A8 and A3): the figure is named for what it is (the leading
+        // pathway's probability where the scenario's loop moves that, with the pathway's own words), and
+        // a figure the loop left where it was is shown as unchanged.
+        // Review fixes (16 December 2026): once another pathway reads higher, the figure is named by the
+        // pathway it follows, not as the leading pathway.
+        var lead = sh.target === "leading_pathway";
+        var name = lead ? (sh.overtaken ? "The pathway the figure follows" : "Leading pathway") : "Confidence";
+        col.appendChild(el("div", { class: "proj-block proj-shift", "data-target": sh.target || "confidence", "data-unchanged": sh.unchanged ? "1" : "0", "data-overtaken": sh.overtaken ? "1" : "0" }, [
+          el("h4", null, sh.unchanged ? "Why the figure did not move" : "Why the figure moved"),
+          el("p", { class: "proj-figure" }, sh.unchanged ? name + " unchanged at " + pct(sh.to) + "%" : name + " " + pct(startAt) + "% to " + pct(sh.to) + "%"),
+          lead && sh.label ? el("p", { class: "faint proj-shift-pathway" }, sh.overtaken ? "The pathway the figure follows: " + sh.label + " (no longer the highest reading)" : "The leading pathway: " + sh.label) : null,
           notes.length ? el("p", { class: "faint proj-shift-notes" }, notes.join(" ")) : null,
           sh.line ? el("p", null, sh.line) : null
         ]));

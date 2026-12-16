@@ -34,6 +34,17 @@
     // arrives as "information", so the data never names the mechanism).
     var INJECT_TAGS = { inject: "FACILITATOR INJECT", agency: "AGENCY REPORT", third_party: "THIRD-PARTY STATEMENT", information: "NEW INFORMATION" };
     function injectTag(kind) { return INJECT_TAGS[kind] || INJECT_TAGS.inject; }
+    // Reading load (16 December 2026): a note with more behind it (an agency note, say) shows its first
+    // part, and the rest in a fold of its own, closed by default. logAs: "team" or "phone" when this
+    // device may log the opening (the note's key names it to the server); an observer's reading, and a
+    // note read inside a report-back (no key), log nothing.
+    function noteDetail(note, logAs) {
+      if (!note || !note.detail) return null;
+      return UI.fold("More detail", [UI.paras(note.detail)], {
+        className: "note-detail", key: note.key ? "note." + note.key : null, attrs: { "data-detail": "note" },
+        onOpen: note.key && logAs ? function () { core.logDetail(logAs, "note_detail_opened", { note: note.key }); } : null
+      });
+    }
 
     var ASK_KINDS = {
       clarification: { label: "A question about the materials", answer: "Answer to your question", asked: "Your question" },
@@ -121,7 +132,7 @@
     function injectsOf(me) {
       var turns = shape.content(me).turns || {};
       var out = [];
-      Object.keys(turns).forEach(function (n) { (turns[n].injects || []).forEach(function (i) { out.push({ t: i.t, turn: Number(n), text: i.text, kind: i.kind || "inject" }); }); });
+      Object.keys(turns).forEach(function (n) { (turns[n].injects || []).forEach(function (i) { out.push({ t: i.t, turn: Number(n), text: i.text, kind: i.kind || "inject", detail: i.detail, key: i.key }); }); });
       return out;
     }
     // The other side's answers to this side's proposals, and this side's own answers, by proposal id.
@@ -153,7 +164,7 @@
       if (rb.hotline && rb.hotline.length) wrap.appendChild(el("div", { class: "card is-flag" }, [el("h2", null, "Hotline message received"), UI.list(rb.hotline, false, "plain")]));
       if (rb.narrative) wrap.appendChild(el("div", { class: "card prose report-narrative" }, [el("h2", null, "What happened"), UI.paras(rb.narrative)]));
       (rb.events || []).forEach(function (e) {
-        wrap.appendChild(el("div", { class: "inject report-event", role: "note", "data-event": e.id || null }, [el("span", { class: "inject-tag" }, injectTag(e.kind)), UI.paras(e.text)]));
+        wrap.appendChild(el("div", { class: "inject report-event", role: "note", "data-event": e.id || null }, [el("span", { class: "inject-tag" }, injectTag(e.kind)), UI.paras(e.text), noteDetail(e, null)]));
       });
       return wrap;
     }
@@ -631,7 +642,7 @@
       wrap.appendChild(el("details", { class: "chan-section", "data-section": "follow-reveals" }, [
         el("summary", null, "New information and injects (" + injects.length + ")"),
         el("div", { class: "chan-body" }, injects.length ? injects.map(function (i) {
-          return el("div", { class: "inject", role: "note" }, [el("span", { class: "inject-tag" }, injectTag(i.kind) + (i.turn ? " · TURN " + i.turn : "")), UI.paras(i.text)]);
+          return el("div", { class: "inject", role: "note" }, [el("span", { class: "inject-tag" }, injectTag(i.kind) + (i.turn ? " · TURN " + i.turn : "")), UI.paras(i.text), noteDetail(i, data.logAs || null)]);
         }) : el("p", { class: "faint" }, "Nothing yet."))
       ]));
       return wrap;
@@ -662,11 +673,13 @@
     // The follow data of a group payload (a phone).
     function followDataOfGroup(me) {
       var ch = channelsOf(me);
-      return { reportBacks: me.statementsReleased || {}, inbox: ch.hotline.inbox || [], requests: ch.requests, notices: ch.notices, injects: injectsOf(me), verifications: verificationsOf(me), otherName: otherNameOf(me) };
+      // Reading load: a phone (me.seat) or a team device that follows logs its own opening of a note's detail.
+      return { reportBacks: me.statementsReleased || {}, inbox: ch.hotline.inbox || [], requests: ch.requests, notices: ch.notices, injects: injectsOf(me), verifications: verificationsOf(me), otherName: otherNameOf(me), logAs: me.seat ? "phone" : "team" };
     }
 
     return {
       injectTag: injectTag,
+      noteDetail: noteDetail,
       clock: clock,
       channelsCard: channelsCard,
       dissentCard: dissentCard,

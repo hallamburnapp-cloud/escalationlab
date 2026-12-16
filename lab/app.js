@@ -725,7 +725,9 @@
   // (lab/team.js), given this file's helpers.
   var team = window.LabTeam({
     el: el, UI: UI, api: api, store: store, shape: shape, pollNow: pollNow, setText: setText, leverDefs: leverDefs,
-    sessionId: function (me) { return shape.session(me).id || ""; }, isTurnStage: isTurnStage, turnOfStage: turnOfStage
+    sessionId: function (me) { return shape.session(me).id || ""; }, isTurnStage: isTurnStage, turnOfStage: turnOfStage,
+    // Reading load: the log of a fold's opening (a note's own detail).
+    logDetail: logDetail
   });
 
   // WP5b: the participants' layer on the team's devices (lab/participants.js), given this file's
@@ -734,7 +736,9 @@
   var parts = window.LabParticipants({
     el: el, UI: UI, api: api, store: store, shape: shape, setText: setText, pollNow: pollNow,
     cardView: cardView, rangeField: rangeField, situationView: situationView, panelView: panelView, recordView: recordView,
-    turnOfStage: turnOfStage, isTurnStage: isTurnStage
+    turnOfStage: turnOfStage, isTurnStage: isTurnStage,
+    // Reading load: the fold of the brief, and the log of a fold's opening.
+    briefDetail: briefDetail, logDetail: logDetail
   });
   var bar = parts.teamBar();
   document.getElementById("topbar").insertAdjacentElement("afterend", bar.node);
@@ -1213,9 +1217,44 @@
     return el("div", { class: "card" }, [el("h3", null, title), UI.list(items)]);
   }
 
+  // Reading load (16 December 2026): the opening of a fold, logged by the server once per device, turn
+  // and fold. who: "team" (a team device: the server logs a non-writing device's as the follower's) or
+  // "phone". This page asks once per fold and stage; a failure is forgotten, so the next opening asks
+  // again. Best effort: it never stops the screen.
+  var detailLogged = {};
+  function logDetail(who, type, payload) {
+    var now = who === "phone" ? participant.me : group.me;
+    var key = [who, type, JSON.stringify(payload || {}), now ? shape.stage(now) : ""].join("|");
+    if (detailLogged[key]) return;
+    detailLogged[key] = true;
+    api("POST", who === "phone" ? "/api/participant/event" : "/api/me/event", { type: type, payload: payload || {} }).catch(function () { delete detailLogged[key]; });
+  }
+
+  // The brief's second level: what the scenario keeps behind More detail (the shared context's detail,
+  // then the brief's own headings), closed by default; null when there is none, so a brief without
+  // detail reads exactly as it did. onOpen is called each time the fold is opened.
+  var BRIEF_HEADINGS = [["objectives", "Your objectives"], ["red_lines", "Your red lines"], ["know", "What you know"], ["estimate", "What you think you know"], ["options", "Prepared options"]];
+  function briefDetail(me, opts) {
+    opts = opts || {};
+    var bg = shape.background(me);
+    var brief = shape.brief(me);
+    var detail = brief.detail || {};
+    var body = [];
+    if (bg.detail && bg.detail.length) body.push(el("div", { class: "prose" }, UI.list(bg.detail, false, "plain")));
+    BRIEF_HEADINGS.forEach(function (h) {
+      var lines = UI.detailLines(brief[h[0]], detail[h[0]]);
+      if (lines.length) body.push(el("div", { class: "card is-quiet", "data-detail-list": h[0] }, [el("h3", null, h[1]), UI.list(lines)]));
+    });
+    if (!body.length) return null;
+    return UI.fold("More detail", body, { key: "brief." + (opts.where || "bar"), attrs: { "data-detail": "brief" }, onOpen: opts.onOpen });
+  }
+
   // The briefing as a group reads it: role, Background, capabilities, the side's brief. Shared by
   // the briefing screen and the facilitator's printed participant pack (renderConsolePreview).
-  function briefingView(me) {
+  // Reading load: the essentials first; what the scenario keeps behind More detail is in one fold at
+  // the end (opts.onDetail is called when it is opened).
+  function briefingView(me, opts) {
+    opts = opts || {};
     var bg = shape.background(me);
     var brief = shape.brief(me);
     return el("div", { class: "screen" }, [
@@ -1225,24 +1264,39 @@
       // WP5a (brief 7.2): the relationship between the two states and what is at stake, when the scenario has them.
       bg.baseline ? el("div", { class: "prose" }, UI.paras(bg.baseline)) : null,
       bg.stakes ? el("div", { class: "prose" }, UI.paras(bg.stakes)) : null,
+      bg.context && bg.context.length ? el("div", { class: "prose shared-context" }, UI.list(bg.context, false, "plain")) : null,
       capabilitiesTable(me) ? el("div", { class: "card" }, [el("h3", null, "Capabilities"), capabilitiesTable(me)]) : null,
       el("h2", { class: "section-head" }, "Your side"),
       el("div", { class: "grid-3" }, [briefBox("What you know", brief.know), briefBox("What you think you know", brief.estimate), briefBox("Prepared options", brief.options)]),
       // WP5a: the side's private objectives and red lines, when the scenario has them.
-      brief.objectives || brief.red_lines ? el("div", { class: "grid-2" }, [briefBox("Your objectives", brief.objectives), briefBox("Your red lines", brief.red_lines)]) : null
+      brief.objectives || brief.red_lines ? el("div", { class: "grid-2" }, [briefBox("Your objectives", brief.objectives), briefBox("Your red lines", brief.red_lines)]) : null,
+      briefDetail(me, { where: "briefing", onOpen: opts.onDetail })
     ]);
   }
 
   // WP5a (brief 4.2, 4.8): a side's system card, or its agencies card, as the server sends it (title,
   // labels and the fields present) or, for the printed pack, as the scenario holds it. One screen.
+  // Reading load (16 December 2026): the fields are the card's essentials; what the scenario keeps
+  // behind More detail (card.detail, under the same headings) is in one fold at the end, closed by
+  // default (opts.onDetail is called when it is opened). A card without detail reads as it did.
   var CARD_FIELDS = ["purpose", "inputs", "not_connected_to", "how_to_read", "testing", "track_record", "recipients", "limitations"];
-  function cardView(card) {
+  function cardView(card, opts) {
     if (!card) return null;
+    opts = opts || {};
     var labels = card.labels || {};
+    var detail = card.detail || {};
+    var more = CARD_FIELDS.map(function (f) {
+      var d = detail[f];
+      if (d === undefined || d === null) return null;
+      // A text field's detail follows its text; a list's lines are further lines or continue a line.
+      var lines = Array.isArray(d) ? UI.detailLines(card[f], d) : (String(d).trim() ? [String(d).trim()] : []);
+      if (!lines.length) return null;
+      return el("div", { class: "field", "data-detail-list": f }, [el("h3", null, labels[f] || f), Array.isArray(d) ? UI.list(lines) : UI.paras(lines[0])]);
+    }).filter(function (x) { return x; });
     return el("div", { class: "card system-card" }, [card.title ? el("h2", null, card.title) : null].concat(CARD_FIELDS.filter(function (f) { return card[f] !== undefined; }).map(function (f) {
       var v = card[f];
       return el("div", { class: "field" }, [el("h3", null, labels[f] || f), Array.isArray(v) ? UI.list(v) : UI.paras(v)]);
-    })));
+    }), more.length ? [UI.fold("More detail", more, { key: "card", attrs: { "data-detail": "card" }, onOpen: opts.onDetail })] : []));
   }
 
   // WP5b (brief 10.2): the onboarding screen, first at the briefing on each team device (levers.json
@@ -1295,7 +1349,7 @@
         el("p", { class: "kicker" }, "Briefing"),
         el("h1", null, shape.scenario(me).title || "Background"),
         el("p", { class: "lede" }, "You are " + shape.sideName(me) + "."),
-        briefingView(me),
+        briefingView(me, { onDetail: function () { logDetail("team", "brief_detail_opened"); } }),
         el("div", { class: "card is-flag" }, [
           el("p", null, "When the table has read the briefing, press Ready. Each participant should also have completed the consent and the short opening questions on their phone."),
           el("div", { class: "actions" }, [readyButton]),
@@ -1313,11 +1367,12 @@
   // WP4b: each inject carries the tag of its kind (a prepared event, an agency report, a third
   // party's statement, new information when a claim is revealed); one without a kind is the
   // facilitator's own, as before.
+  // Reading load: a note with more behind it shows its first part, and the rest in its own fold.
   function injectsBlock(turn) {
     var injects = shape.injects(turn);
     if (!injects.length) return null;
     return el("div", { class: "screen" }, injects.map(function (inject) {
-      return el("div", { class: "inject", role: "note", "data-kind": inject.kind || "inject" }, [el("span", { class: "inject-tag" }, team.injectTag(inject.kind)), UI.paras(inject.text)]);
+      return el("div", { class: "inject", role: "note", "data-kind": inject.kind || "inject" }, [el("span", { class: "inject-tag" }, team.injectTag(inject.kind)), UI.paras(inject.text), team.noteDetail(inject, "team")]);
     }));
   }
 
@@ -1380,10 +1435,34 @@
     // line says the phones are answering (never a count or an answer).
     var pollCard = parts.pollCard({ who: "scribe" });
     var pollLine = parts.pollNote();
+    // Reading load (16 December 2026): the step's action (the button that moves the team on) is at the
+    // foot of the step, below the material it follows. A link under the step bar takes the team to it,
+    // so the first screen of every step shows where the action is without scrolling. It is shown when
+    // the step has such an action (data-step-action) and the action is below the first screen.
+    var skip = el("a", { href: "#", class: "step-skip" }, "Skip to this step's action");
+    skip.hidden = true;
+    skip.addEventListener("click", function (ev) {
+      ev.preventDefault();
+      var target = stepAction();
+      if (!target) return;
+      target.scrollIntoView({ block: "center" });
+      var focusable = target.matches("button, a, input") ? target : target.querySelector("button");
+      if (focusable) focusable.focus({ preventScroll: true });
+    });
+    function stepAction() {
+      var all = body.querySelectorAll("[data-step-action]");
+      for (var i = 0; i < all.length; i++) if (all[i].offsetParent) return all[i];
+      return null;
+    }
+    function placeSkip() {
+      var target = stepAction();
+      skip.hidden = !target || target.getBoundingClientRect().top + window.pageYOffset < window.innerHeight;
+    }
     var node = el("div", { class: "screen" }, [
       el("p", { class: "kicker" }, (shape.scenario(me).shortTitle || "") + " · " + shape.sideName(me) + " · Turn " + turn),
       el("h1", null, title),
       steps.node,
+      skip,
       banner.node,
       pollLine.node,
       pollCard.node,
@@ -1414,8 +1493,10 @@
         if (notice) lead.appendChild(notice);
       }
       channels.update(me2);
+      setTimeout(placeSkip, 0);
     }
     update(me);
+    setTimeout(placeSkip, 0);
     return { node: node, body: body, update: update };
   }
 
@@ -1428,7 +1509,7 @@
         store.set(openedKey, "1");
         api("POST", "/api/me/event", { type: "indicators_opened", payload: { turn: turn } }).catch(function () { store.remove(openedKey); });
       }
-      var next = el("button", { type: "button", class: "btn btn-primary" }, "Continue to the initial assessment");
+      var next = el("button", { type: "button", class: "btn btn-primary", "data-step-action": "" }, "Continue to the initial assessment");
       next.addEventListener("click", function () { setGroupStep(me, turn, "pre"); });
       var frame = turnFrame(me, turn, "Indicators", "indicators");
       UI.append(frame.body, [situationView(t), el("div", { class: "actions is-end" }, [next])]);
@@ -1484,7 +1565,7 @@
       };
       var locked = timerLocked(me);
       var error = el("div", { class: "notice is-error", role: "alert" });
-      var submit = el("button", { type: "button", class: "btn btn-primary" }, phase === "pre" ? "Open assessment" : "Continue to the decision");
+      var submit = el("button", { type: "button", class: "btn btn-primary", "data-step-action": "" }, phase === "pre" ? "Open assessment" : "Continue to the decision");
       function checkComplete() { submit.disabled = locked || values.intent === null || values.probability === null || values.confidence === null; }
 
       var intentGroup = el("fieldset", { class: "choices" }, [el("legend", null, defs.intent.text)]);
@@ -1566,7 +1647,7 @@
       // Deliberate (client event assessment_read); its first question, measure or hotline message
       // moves it there too. Guidance only: nothing on this screen waits for it.
       var readKey = "assessmentRead." + sid + "." + turn;
-      var readButton = el("button", { type: "button", class: "btn", id: "assessmentRead" }, "Start deliberating");
+      var readButton = el("button", { type: "button", class: "btn", id: "assessmentRead", "data-step-action": "" }, "Start deliberating");
       var readNote = el("p", { class: "muted", role: "status" }, "Press this when the team has read the assessment and the materials above, and is ready to discuss them.");
       var readCard = el("div", { class: "card is-quiet deliberate-card" }, [el("div", { class: "actions" }, [readButton]), readNote]);
       readCard.hidden = true;
@@ -1744,6 +1825,9 @@
             " ",
             el("span", null, e.text || ""),
             e.attribution ? el("span", { class: "faint evidence-source" }, " Source: " + e.attribution) : null,
+            // Reading load: an item whose full text is kept behind it shows a short label first; the
+            // full text opens on the item, and the opening is logged (a follower's as its own).
+            e.detail ? UI.fold("Full text", [UI.paras(e.detail)], { className: "evidence-detail", key: "evidence." + sid + "." + turn + "." + e.id, attrs: { "data-evidence-detail": e.id || "" }, onOpen: function () { logDetail(opts.who === "phone" ? "phone" : "team", "evidence_detail_opened", { item: e.id }); } }) : null,
             // WP5b: once a claim the item rests on has been revealed to the side, the reveal marker.
             parts.revealMark(e)
           ]);
@@ -1785,7 +1869,7 @@
       verifyPick.hidden = !items.length;
     }
     fillItems(vInit);
-    var verifyButton = UI.confirmButton("Request verification", "Request verification of the information? The result takes a few minutes of turn time.", function () {
+    var verifyButton = UI.confirmButton("Request verification", "Request verification of the information?", function () {
       verifyButton.setDisabled(true);
       var item = verifySelect.value || null;
       var payload = item ? { item: item } : {};
@@ -1798,7 +1882,23 @@
         if (err.code === "already_requested") { verifyNote.textContent = "Verification has already been requested."; return; }
         verifyNote.textContent = "Could not request verification: " + err.message; verifyButton.setDisabled(false);
       });
-    }, { extra: function () { return el("p", { class: "muted" }, "To verify: " + itemLabel(shape.turn(group.me || me) ? shape.turn(group.me || me).verification : vInit, verifySelect.value || null) + "."); } });
+    }, { extra: function () {
+      // Team screen (B4): how long this request takes, as the server will schedule it (a side that
+      // verifies through its agencies waits longer), so the team can weigh it against the clock.
+      var vNow = shape.turn(group.me || me) ? shape.turn(group.me || me).verification : vInit;
+      var took = verifyTime(vNow, verifySelect.value || null);
+      return el("p", { class: "muted verify-cost" }, "To verify: " + itemLabel(vNow, verifySelect.value || null).replace(/\.\s*$/, "") + ". " + (took ? "The result takes " + took + " of turn time." : "The result takes a few minutes of turn time."));
+    } });
+    // "about 8 minutes", "about 25 seconds": the seconds the server gives for the item (or for the
+    // assessment as a whole), or "" when it gives none (a session's payload from an earlier server).
+    function verifyTime(v, id) {
+      var found = id ? ((v && v.items) || []).filter(function (i) { return i.id === id; })[0] : null;
+      var secs = found ? found.seconds : (v ? v.seconds : null);
+      if (typeof secs !== "number" || !(secs >= 0)) return "";
+      if (secs >= 90) { var half = Math.round(secs / 30) / 2; return "about " + half + " minute" + (half === 1 ? "" : "s"); }
+      var s5 = Math.max(5, Math.round(secs / 5) * 5);
+      return "about " + s5 + " seconds";
+    }
     function showPending(item, dueAt) {
       verifyButton.setDisabled(true);
       verifySelect.disabled = true;
@@ -1989,7 +2089,8 @@
   // contributing factors, and the main reason for the posture. Their wording is levers.json's.
   function commitRules(me) {
     var c = (shape.session(me) || {}).commit || {};
-    return { december: !!c.decemberFields, reason: !!c.mainReason };
+    // Team screen (B2): tone: the statement's tone is asked with the statement, not on the decision form.
+    return { december: !!c.decemberFields, reason: !!c.mainReason, tone: c.statementTone === "statement" };
   }
 
   function decisionProblems(me, turn) {
@@ -2168,7 +2269,10 @@
           var radio = el("input", { type: "radio", name: "d-rung", value: String(r.rung), id: "d-rung-" + r.rung });
           if (locked) radio.disabled = true;
           rungRadios[r.rung] = radio;
-          var label = el("label", { class: "choice rung", for: radio.id }, [radio, el("span", { class: "rung-n" }, String(r.rung)), el("span", null, r.label || "")]);
+          // Team screen (B1): a rung the other side does not see unless it is detected says so, in
+          // the server's words (levers.json decision.rung.covert; the rung is marked by the server).
+          var covertNote = r.covert && def.covert ? el("span", { class: "rung-covert", "data-covert-rung": String(r.rung) }, def.covert) : null;
+          var label = el("label", { class: "choice rung", for: radio.id }, [radio, el("span", { class: "rung-n" }, String(r.rung)), el("span", { class: "rung-text" }, [r.label || "", covertNote])]);
           radio.addEventListener("change", function () { if (radio.checked) pickRung(r); });
           group.appendChild(label);
         });
@@ -2245,7 +2349,7 @@
       var dissent = team.dissentCard(me, turn);
 
       var problems = el("div", { class: "notice", role: "alert" });
-      var review = el("button", { type: "button", class: "btn btn-primary" }, "Review");
+      var review = el("button", { type: "button", class: "btn btn-primary", "data-step-action": "" }, "Review");
       review.addEventListener("click", function () {
         var missing = decisionProblems(me, turn);
         if (missing.length) {
@@ -2319,7 +2423,10 @@
     if (ladder && ladder.length && defs.levers.some(function (l) { return record[l.id]; })) {
       var rn = rungOf(ladder, record, me.content && me.content.ladderBeside, me.content && me.content.ladderNames);
       var rung = ladder.filter(function (x) { return x.rung === rn; })[0];
-      wrap.appendChild(UI.recordRow(rungLabel, rung ? "Rung " + rung.rung + ": " + rung.label : "Custom posture (the levers match no rung)"));
+      // Team screen (B1): a covert rung says so here too (and that levers set beside it can be seen).
+      var rdef = defs.decision.rung || {};
+      var covertText = rung && rung.covert && rdef.covert ? " " + rdef.covert + (rdef.covert_beside && rungFit(rung, record, (me.content && me.content.ladderBeside) || []) === "added" ? " " + rdef.covert_beside : "") : "";
+      wrap.appendChild(UI.recordRow(rungLabel, rung ? "Rung " + rung.rung + ": " + rung.label + (covertText ? "." + covertText : "") : "Custom posture (the levers match no rung)"));
     } else if (record.rung !== undefined && record.rung !== null) wrap.appendChild(UI.recordRow(rungLabel, "Rung " + record.rung));
     else if (record.rung_custom) wrap.appendChild(UI.recordRow(rungLabel, "Custom posture"));
     defs.levers.forEach(function (lever) {
@@ -2342,7 +2449,17 @@
     wrap.appendChild(UI.recordRow(defs.decision.nuclear_influence.label, labelFor("nuclear_influence", record.nuclear_influence)));
     wrap.appendChild(UI.recordRow(defs.decision.recommendation_confidence.label, record.recommendation_confidence === undefined || record.recommendation_confidence === null ? null : record.recommendation_confidence + "%"));
     if (opts.statement !== undefined) wrap.appendChild(UI.recordRow(defs.decision.statement.label, opts.statement));
+    // Team screen (B2): the tone given with the statement, where the session asks it there.
+    if (opts.tone && defs.decision.statement_tone) wrap.appendChild(UI.recordRow(defs.decision.statement_tone.label, labelFor("statement_tone", opts.tone)));
     return wrap;
+  }
+
+  // Team screen (B2): the tone a record view shows beside a statement: the tone it was sent with, or
+  // (while it is still a draft) the tone drafted with it; none for a declined or missing statement.
+  function toneShown(sub, draft) {
+    if (sub && sub.statement) return sub.statementTone || null;
+    if (sub && (sub.statementDeclined || sub.locked)) return null;
+    return draft && draft.statement ? draft.public_statement || null : null;
   }
 
   function renderReview(me, turn, step, key) {
@@ -2369,6 +2486,7 @@
           submit.setDisabled(false);
         });
       }, { class: "btn-primary", yesLabel: "Submit" });
+      submit.setAttribute("data-step-action", "");
       var frame = turnFrame(me, turn, "Review", "review");
       var authority = shape.session(me).authority;
       // Release review fixes (R-07): a verification still on its way when the team submits is not lost:
@@ -2401,14 +2519,43 @@
       updateCount(count, input.value, max);
       input.addEventListener("input", function () { updateCount(count, input.value, max); draftChange(me, turn, { statement: input.value }); });
       var error = el("div", { class: "notice is-error", role: "alert" });
+      // Team screen (B2; setting statement_tone_step "statement"): the tone is asked here, with the
+      // statement (warn, reassure or neither; levers.json decision.statement_tone), and is sent with it.
+      // "No public statement" sends none. A session that asks the tone on the decision form has no
+      // choice here, as before.
+      var toneDef = commitRules(me).tone ? defs.statement_tone || { label: "Tone of this statement", options: [{ value: "warn", label: "Warn" }, { value: "reassure", label: "Reassure" }, { value: "none", label: "Neither" }] } : null;
+      var toneValue = toneDef ? draft.public_statement || null : null;
+      var toneNode = null;
+      if (toneDef) {
+        var seg = el("div", { class: "segmented", role: "radiogroup", "aria-labelledby": "statement-tone-label" });
+        (toneDef.options || []).forEach(function (opt) {
+          var radio = el("input", { type: "radio", name: "statement-tone", value: opt.value, id: "statement-tone-" + opt.value });
+          if (toneValue === opt.value) radio.checked = true;
+          if (locked) radio.disabled = true;
+          var label = el("label", { for: radio.id, class: radio.checked ? "is-checked" : "" }, [radio, opt.label]);
+          radio.addEventListener("change", function () {
+            Array.prototype.forEach.call(seg.querySelectorAll("label"), function (l) { l.classList.toggle("is-checked", l.querySelector("input").checked); });
+            toneValue = opt.value;
+            error.textContent = "";
+            draftChange(me, turn, { public_statement: opt.value });
+          });
+          seg.appendChild(label);
+        });
+        toneNode = el("div", { class: "lever statement-tone" }, [
+          el("div", { class: "lever-head" }, [el("span", { id: "statement-tone-label", class: "label" }, toneDef.label), toneDef.help ? el("span", { class: "lever-desc" }, toneDef.help) : null]),
+          seg
+        ]);
+      }
       var submit = UI.confirmButton("Submit statement", "Submit this public statement? It will be shown to the other side.", function () {
         var text = input.value.trim();
         if (!text) { error.textContent = "Write the statement first."; return; }
         if (UI.wordCount(text) > max) { error.textContent = "The statement is over " + max + " words."; return; }
+        if (toneDef && !toneValue) { error.textContent = "Choose the tone of the statement: " + (toneDef.options || []).map(function (o) { return o.label; }).join(", ") + "."; return; }
         submit.setDisabled(true);
-        flushDraftNow().then(function () { return api("POST", "/api/me/statement", { turn: turn, text: text }); }).then(function () {
+        var sent = toneDef ? { turn: turn, text: text, tone: toneValue } : { turn: turn, text: text };
+        flushDraftNow().then(function () { return api("POST", "/api/me/statement", sent); }).then(function () {
           var subs = me.submissions || (me.submissions = {});
-          subs[turn] = Object.assign({}, subs[turn] || {}, { statement: text });
+          subs[turn] = Object.assign({}, subs[turn] || {}, { statement: text }, toneDef ? { statementTone: toneValue } : {});
           UI.announce("Statement submitted.");
           setGroupStep(me, turn, "done");
           pollNow(true);
@@ -2428,11 +2575,12 @@
         }, function (err) { error.textContent = "Could not record it: " + err.message; decline.setDisabled(false); submit.setDisabled(false); });
       }, { class: "btn-quiet", yesLabel: "Make no statement" });
       if (locked) decline.setDisabled(true);
+      submit.setAttribute("data-step-action", "");
       var frame = turnFrame(me, turn, "Public statement", "statement");
       var dissent = team.dissentCard(me, turn);
       UI.append(frame.body, [
-        el("p", { class: "lede" }, "Your advice has been submitted. Now write the public statement your side issues this turn, in character, or choose to make none."),
-        el("div", { class: "card" }, [UI.field(defs.statement.label, input, { help: "Up to " + max + " words.", after: count })]),
+        el("p", { class: "lede" }, toneDef ? "Your advice has been submitted. Now write the public statement your side issues this turn, in character, and choose its tone, or choose to make none." : "Your advice has been submitted. Now write the public statement your side issues this turn, in character, or choose to make none."),
+        el("div", { class: "card" }, [UI.field(defs.statement.label, input, { help: "Up to " + max + " words.", after: count }), toneNode]),
         error,
         el("div", { class: "actions" }, [submit, decline, saveIndicator()]),
         dissent.node
@@ -2455,7 +2603,7 @@
         el("div", { class: "waiting" }, [el("strong", null, "Waiting for the other side / facilitator."), el("span", null, "Your record for this turn is below.")]),
         sub.timedOut ? el("div", { class: "notice" }, "Submitted after the time limit.") : null,
         tooLate ? el("div", { class: "notice", id: "statementTooLate" }, "The report-back for Turn " + turn + " has been released, so no public statement can be sent for this turn now.") : null,
-        el("div", { class: "card" }, [el("h2", null, "Your advice"), recordView(me, record, { assessments: shape.assessments(me, turn), statement: tooLate ? "No public statement was sent." : statementShown(sub, shape.draft(me, turn).statement) })]),
+        el("div", { class: "card" }, [el("h2", null, "Your advice"), recordView(me, record, { assessments: shape.assessments(me, turn), statement: tooLate ? "No public statement was sent." : statementShown(sub, shape.draft(me, turn).statement), tone: tooLate ? null : toneShown(sub, shape.draft(me, turn)) })]),
         dissent.node
       ]);
       root.appendChild(frame.node);
@@ -2603,7 +2751,7 @@
           var rec = turns[turn] || {};
           var assessments = (d.assessments && d.assessments[side] && d.assessments[side][turn]) || null;
           col.appendChild(el("h3", null, "Turn " + turn));
-          col.appendChild(recordView(me, rec.record || {}, { assessments: assessments, statement: statementShown(rec, null) }));
+          col.appendChild(recordView(me, rec.record || {}, { assessments: assessments, statement: statementShown(rec, null), tone: toneShown(rec, null) }));
         });
         dec.appendChild(col);
       });
@@ -3056,7 +3204,9 @@
     var path = parsed.path.split("/");
     clearTopBar();
     if (path[1] === "new") return renderConsoleNew();
-    if (path[1] === "session" && path[2]) return renderConsoleSession(path[2]);
+    // Console simplification (16 December 2026): the view ("run" or "all") and the Run view's tab may
+    // follow the session id in the address: #console/session/<id>/all, #console/session/<id>/run/messages.
+    if (path[1] === "session" && path[2]) return renderConsoleSession(path[2], path[3], path[4]);
     // WP3b: runs (the same two teams playing one or two scenarios, one session each).
     if (path[1] === "runs" && path[2] === "new") return renderConsoleRunNew();
     if (path[1] === "runs" && path[2] && path[3] === "cards") return renderConsoleRunCards(path[2]);
@@ -3079,7 +3229,7 @@
           steps
         ]),
         consoleNav(), contentProblemsBanner(),
-        el("p", { class: "notice", id: "preflightLink" }, ["Before a session with participants, run the ", el("a", { href: "#console/preflight" }, "pre-flight check"), ": the model, its speed through the public address, zero data retention, consent wording, content and where the records are kept."]),
+        el("p", { class: "notice", id: "preflightLink" }, ["Before a session with participants, run the ", el("a", { href: "#console/preflight" }, "pre-flight check"), ": the model, one model for every answer, its speed through the public address, the data-retention basis, consent wording, content and where the records are kept."]),
         table]));
       api("GET", "/api/health").then(function (h) { server.textContent = "Lab server online · version " + ((h && h.version) || "unknown") + " · commit " + ((h && h.commit) || "unknown"); }, function () { server.textContent = "The lab server is not answering."; });
       return { table: table, last: null };
@@ -3195,14 +3345,16 @@
         var error = el("div", { class: "notice is-error", role: "alert" });
         var submit = el("button", { type: "submit", class: "btn btn-primary" }, "Create run");
         var form = el("form", { class: "screen" }, [
-          el("div", { class: "card" }, [UI.field("Run label (for your records)", label), el("div", { class: "grid-2" }, [UI.field("First team", team1, { help: "A label such as Team 1, never a participant's name." }), UI.field("Second team", team2, { help: "A label such as Team 2, never a participant's name." })])]),
-          first.node,
-          el("label", { class: "choice", for: "runWithSecond" }, [withSecond, el("span", null, "A second scenario, played after the first by the same teams")]),
-          second.node,
-          el("div", { class: "card" }, [condition.node, el("label", { class: "choice", for: "runChat" }, [chat, el("span", null, "Condition C: allow 'Ask the assistant'")])]),
-          el("div", { class: "card" }, [UI.field("Turn length (minutes)", minutes, { help: "The turn's only deadline. By default the sum of the steps' suggested minutes, so the turn ends at the end of the commit step." }), expiry.node, clockWarning, turnEngine.node]),
-          el("div", { class: "card" }, [el("h2", null, "Settings"), UI.field("Group size (people per table)", groupSize), observerScope.node,
-            el("label", { class: "choice", for: "runRehearsal" }, [rehearsal, el("span", null, "Rehearsal: every export row is stamped rehearsal, so its data can never be taken for research data")]), timeScaleField]),
+          formGroup("The teams, the scenarios and the condition", [UI.field("Run label (for your records)", label), el("div", { class: "grid-2" }, [UI.field("First team", team1, { help: "A label such as Team 1, never a participant's name." }), UI.field("Second team", team2, { help: "A label such as Team 2, never a participant's name." })]),
+            first.node,
+            el("label", { class: "choice", for: "runWithSecond" }, [withSecond, el("span", null, "A second scenario, played after the first by the same teams")]),
+            second.node,
+            condition.node,
+            el("label", { class: "choice", for: "runRehearsal" }, [rehearsal, el("span", null, "Rehearsal: every export row is stamped rehearsal, so its data can never be taken for research data")]),
+            el("p", { class: "muted small form-note", id: "runRehearsalNote" }, REHEARSAL_NOTE), timeScaleField], "runGroupScenario"),
+          formGroup("Timing", [turnEngine.turnsNote, UI.field("Turn length (minutes)", minutes, { help: "The turn's only deadline. By default the sum of the steps' suggested minutes, so the turn ends at the end of the commit step." }), expiry.node, clockWarning, turnEngine.node], "runGroupTiming"),
+          formGroup("Who decides and channels", [el("p", { class: "muted small form-note" }, DECIDES_NOTE), UI.field("Group size (people per table)", groupSize), observerScope.node], "runGroupChannels"),
+          formGroup("The live system (condition C)", [el("label", { class: "choice", for: "runChat" }, [chat, el("span", null, "Condition C: allow 'Ask the assistant'")])], "runGroupLive"),
           error,
           el("div", { class: "actions" }, [submit])
         ]);
@@ -3333,6 +3485,12 @@
     });
   }
 
+  // Console simplification (16 December 2026): the New session and New run forms group their fields under
+  // plain headings, and say on the form what a rehearsal is and what keeps its default. No default changes.
+  function formGroup(title, children, id) { return el("section", { class: "card form-group", id: id || null }, [el("h2", null, title)].concat(children)); }
+  var REHEARSAL_NOTE = "A rehearsal is a practice run, never research data: every export row is stamped rehearsal; its clocks can run faster (the time scale); play can be reopened from the survey or the debrief at any time, with a reason; and a DRAFT scenario can be played only in a rehearsal unless the server allows DRAFT sessions.";
+  var DECIDES_NOTE = "The team decides (its authority), and the hotline, requests for information and messages to a third party keep their defaults. Each can be changed on the session's Settings card: the authority and the scope of requests for information until Turn 1 opens, the other channels at any time.";
+
   function renderConsoleNew() {
     setPoll(null);
     show("console:new", function (root) {
@@ -3404,8 +3562,8 @@
           });
           advancedBody.appendChild(el("p", { class: "muted small" }, "Each field shows the default for a new session. They apply to the model's calls in condition C and to the simulated adversary in lab mode, and they can be changed later from the session's Settings card."));
         }, function () { advanced.hidden = true; });
-        var liveCard = el("div", { class: "card" }, [
-          el("h2", null, "Live AI settings (condition C)"),
+        var liveCard = el("section", { class: "card form-group", id: "newGroupLive" }, [
+          el("h2", null, "The live system (condition C and lab mode)"),
           liveSystem,
           el("label", { class: "choice", for: "newAutoRelease" }, [autoRelease, el("span", null, "Auto-release generated output without review (a generative panel; the adversary's move in lab mode)")]),
           el("label", { class: "choice", for: "newChat" }, [chat, el("span", null, "Allow 'Ask the assistant'")]),
@@ -3420,16 +3578,13 @@
         var error = el("div", { class: "notice is-error", role: "alert" });
         var submit = el("button", { type: "submit", class: "btn btn-primary" }, "Create session");
         var form = el("form", { class: "screen" }, [
-          el("div", { class: "card" }, [UI.field("Scenario", scenarioSelect), condition.node, mode.node, sideHolder]),
-          el("div", { class: "card" }, [UI.field("Turn length (minutes)", minutes, { help: "The turn's only deadline. By default the sum of the steps' suggested minutes, so the turn ends at the end of the commit step." }), expiry.node, clockWarning, turnEngine.node]),
-          liveCard,
-          el("div", { class: "card" }, [UI.field("Label (for your records)", label), UI.field("Seed (recorded; affects nothing yet)", seed), UI.field("Group size (people per table)", groupSize)]),
-          el("div", { class: "card" }, [
-            el("h2", null, "Settings"),
-            observerScope.node,
+          formGroup("The scenario and condition", [UI.field("Scenario", scenarioSelect), condition.node, mode.node, sideHolder, UI.field("Label (for your records)", label),
             el("label", { class: "choice", for: "newRehearsal" }, [rehearsal, el("span", null, "Rehearsal: every export row is stamped rehearsal, so its data can never be taken for research data")]),
-            timeScaleField
-          ]),
+            el("p", { class: "muted small form-note", id: "newRehearsalNote" }, REHEARSAL_NOTE), timeScaleField], "newGroupScenario"),
+          formGroup("Timing", [turnEngine.turnsNote, UI.field("Turn length (minutes)", minutes, { help: "The turn's only deadline. By default the sum of the steps' suggested minutes, so the turn ends at the end of the commit step." }), expiry.node, clockWarning, turnEngine.node], "newGroupTiming"),
+          formGroup("Who decides and channels", [el("p", { class: "muted small form-note" }, DECIDES_NOTE), UI.field("Group size (people per table)", groupSize), observerScope.node], "newGroupChannels"),
+          liveCard,
+          el("details", { id: "newMore" }, [el("summary", null, "Advanced: the seed"), el("div", { class: "details-body" }, [UI.field("Seed (recorded; affects nothing yet)", seed)])]),
           error,
           el("div", { class: "actions" }, [submit])
         ]);
@@ -3486,9 +3641,20 @@
   // suggested minutes. Defaults come from the server's settings table (GET /api/settings), for the
   // scenario when there is one (the turns it authors, at most three); a field left at its default
   // is not sent. load(condition, scenarioId) fills it; read() returns { value } or { error }.
-  var TURN_ENGINE_KEYS = ["turns", "timer_autostart", "on_timeout", "timeout_extend_minutes", "step_minutes"];
+  var TURN_ENGINE_KEYS = ["turns", "timer_autostart", "on_timeout", "timeout_extend_minutes", "step_minutes", "turn_minutes_by_turn", "steps_by_turn"];
   function turnEngineControls(prefix) {
     var body = el("div", { class: "details-body" });
+    // Rules and system (A12): how many turns the session will play, said on the form itself and not
+    // only inside Advanced (#newTurnsNote, #runTurnsNote).
+    var turnsNote = el("p", { class: "muted", id: prefix + "TurnsNote", role: "status" });
+    var turnsInfo = null;
+    function sayTurns() {
+      if (!turnsInfo) { turnsNote.textContent = ""; return; }
+      var chosen = turnsInfo.select && turnsInfo.select.value !== "" ? Number(turnsInfo.select.value) : null;
+      if (!turnsInfo.scenario) turnsNote.textContent = chosen ? "Each session of the run will play " + chosen + " turns (a scenario that authors fewer is refused)." : "Each session of the run will play every turn its scenario authors (at most " + turnsInfo.max + ").";
+      else if (chosen && chosen < turnsInfo.authored) turnsNote.textContent = "This session will play " + chosen + " of the " + turnsInfo.authored + " turns the scenario authors.";
+      else turnsNote.textContent = "This session will play " + turnsInfo.authored + " turns: every turn the scenario authors. Change it under Advanced, below.";
+    }
     var node = el("details", { id: prefix + "TurnEngine", class: "turn-engine" }, [el("summary", null, "Advanced: turns, steps and the clock"), body]);
     var fields = [];
     var seq = 0;
@@ -3523,7 +3689,16 @@
             var options = [el("option", { value: "" }, scenarioId ? "As the scenario authors (" + row.default + ")" : "As each scenario authors (at most " + row.max + ")")];
             for (var n = Number(row.min); n <= most; n++) options.push(el("option", { value: String(n) }, String(n)));
             var select = el("select", { id: id }, options);
+            select.addEventListener("change", sayTurns);
+            turnsInfo = { scenario: !!scenarioId, authored: Number(row.default), max: Number(row.max), select: select };
             built = { row: row, node: UI.field(settingLabel(key), select), read: function () { return select.value === "" ? { changed: false } : { value: Number(select.value), changed: true }; } };
+          } else if (key === "turn_minutes_by_turn" || key === "steps_by_turn") {
+            // Rules and system (A9): a turn's own length and step times, empty by default; only the
+            // turns the scenario authors are offered (a run: as many as any scenario may author).
+            var played = scenarioId && turnsInfo ? turnsInfo.authored : Number(MAX_TURNS_OFFERED);
+            var offered = Object.assign({}, row, { keys: (row.keys || []).filter(function (k) { return Number(k) <= played; }) });
+            built = settingControl(id, offered, {});
+            built.row = row;
           } else if (row.type === "boolean") {
             var box = el("input", { type: "checkbox", id: id, checked: row.default === true });
             built = { row: row, node: el("label", { class: "choice", for: id }, [box, el("span", null, settingLabel(key) + " (default " + settingValueText(key, row.default) + ")")]), read: function () { return { value: box.checked, changed: box.checked !== row.default }; } };
@@ -3533,7 +3708,8 @@
           fields.push(built);
           body.appendChild(built.node);
         });
-        body.appendChild(el("p", { class: "muted small" }, "Steps are guidance shown beside the turn clock; the turn clock is the only deadline. In a rehearsal the time scale shortens the steps and the clock alike. Each of these can be changed later from the session's Settings card, the number of turns only before Turn 1 opens."));
+        body.appendChild(el("p", { class: "muted small" }, "Steps are guidance shown beside the turn clock; the turn clock is the only deadline. In a rehearsal the time scale shortens the steps and the clock alike. A turn's own length and step times are optional: leave them empty and every turn uses the turn length above and the step times here. Each of these can be changed later from the session's Settings card, the number of turns only before Turn 1 opens."));
+        sayTurns();
         changed();
       }, function () { if (mine === seq) node.hidden = true; });
     }
@@ -3546,8 +3722,10 @@
       }
       return { value: out };
     }
-    return { node: node, load: load, read: read, stepSum: stepSum, onChange: function (fn) { listeners.push(fn); } };
+    return { node: node, turnsNote: turnsNote, load: load, read: read, stepSum: stepSum, onChange: function (fn) { listeners.push(fn); } };
   }
+  // The most turns a session may play (the server's limit; the by-turn fields of a run offer them all).
+  var MAX_TURNS_OFFERED = 3;
 
   // The expiry choices of the New session and New run forms (Lock first is not implied: the default is
   // passed to radioRow).
@@ -3650,7 +3828,20 @@
     return base + (participantFlag ? "#p" : "");
   }
 
-  function renderConsoleSession(id) {
+  // Console simplification (16 December 2026): the session page has two views of the same cards. "Run"
+  // (the default; lab/console-run.js) shows a status strip, the one next action with the card it needs,
+  // "Needs you" and tabs; "All controls" is the page as it was, every section in one column. Each card is
+  // one node, moved between the views and tabs and never rebuilt by the move, so typing, an open
+  // confirmation and the hold-while-editing rule are the same in both. The view and the tab are kept in
+  // this tab's sessionStorage and may be given in the address after the session id.
+  var CONSOLE_VIEWS = { run: true, all: true };
+  function consoleViewOf(id, viewArg, tabArg) {
+    var view = CONSOLE_VIEWS[viewArg] ? viewArg : (CONSOLE_VIEWS[store.get("console.view")] ? store.get("console.view") : "run");
+    var tab = tabArg || store.get("console.tab." + id) || "run";
+    return { view: view, tab: tab };
+  }
+
+  function renderConsoleSession(id, viewArg, tabArg) {
     var ctx = show("console:session:" + id, function (root) {
       root.classList.add("is-wide");
       var parts = {
@@ -3666,49 +3857,51 @@
         liveStrip: el("div", { class: "card", id: "consoleLive" }), devices: el("div", { class: "card", id: "consoleDevices" }), notices: el("div", { class: "card", id: "consoleNotices" }),
         polls: el("div", { class: "card", id: "consolePolls" }), reveal: el("div", { class: "card", id: "consoleReveal" }),
         adversary: el("div", { class: "screen" }), transcripts: el("div", { class: "side-cols" }),
-        survey: el("div", { class: "card" }), settings: el("div", { class: "card" }), exports: el("div", { class: "card" }), close: el("div", { class: "card" }), debrief: el("div")
+        survey: el("div", { class: "card" }), settings: el("div", { class: "card" }), exports: el("div", { class: "card" }), close: el("div", { class: "card" }), debrief: el("div"),
+        // Console simplification: the Run view's own parts (lab/console-run.js): the status strip, the next
+        // action, "Needs you", the earlier turns' records folded under Records, and where observers' notes are.
+        strip: el("div", { class: "card run-strip", id: "runStrip" }), next: el("div", { class: "card run-next", id: "runNext" }),
+        needs: el("div", { class: "card run-needs", id: "runNeeds" }), earlier: el("div", { class: "card", id: "runEarlier" }), notesNote: el("div", { class: "card", id: "runNotesNote" })
       };
+      // "All controls": the sections in the order the page has always had.
+      var allOrder = [
+        ["Live", ["liveStrip"]], ["Codes and links", ["codes"]], ["Team devices", ["devices"]], ["Stage", ["stage"]], ["Steps", ["steps"]], ["Timer", ["timer"]],
+        ["Hotline", ["hotline"]], ["Questions and requests", ["queue", "answered"]], ["Live drafts", ["drafts"]], ["Confidence poll", ["polls"]], ["Inject", ["inject"]],
+        ["Notices", ["notices"]], ["Branch", ["branch"]], ["Adjudication", ["adjudication"]], ["Claims", ["claims"]], ["Assessment shifts", ["shifts"]], ["AI review", ["ai"]],
+        ["Live system", ["live"]], ["Model fallbacks", ["fallbacks"]], ["Adversary move", ["adversary"]], ["Assistant transcripts", ["transcripts"]], ["Survey", ["survey"]],
+        ["Debrief reveal", ["reveal"]], ["Settings", ["settings"]], ["Exports", ["exports"]], ["Close", ["close"]], [null, ["debrief"]]
+      ];
+      var allNodes = [];
+      allOrder.forEach(function (sec) {
+        if (sec[0]) allNodes.push(el("h2", { class: "section-head" }, sec[0]));
+        sec[1].forEach(function (name) { allNodes.push(parts[name]); });
+      });
+      var allTop = el("div", { class: "console-all-top" });
+      var allBox = el("div", { class: "screen console-all", id: "allControls" });
+      var runBox = el("div", { class: "screen console-run", id: "runView" });
+      var park = el("div", { class: "console-park", hidden: true });
+      // Only the chosen view is in the document: the other is detached, so nothing of it is read or found twice.
+      var viewHolder = el("div", { class: "screen console-views" });
+      var built = { id: id, parts: parts, views: {}, cardBoxes: {}, statuses: {}, timerLeft: null, sideClocks: {}, runningCommit: null };
+      var initial = consoleViewOf(id, viewArg, tabArg);
+      built.run = runViewUI().build(built, { allTop: allTop, allBox: allBox, allNodes: allNodes, runBox: runBox, park: park, viewHolder: viewHolder, view: initial.view, tab: initial.tab });
       root.appendChild(el("div", { class: "screen" }, [
-        el("p", { class: "kicker" }, "Facilitator console"), parts.head, consoleNav(), parts.status,
-        el("h2", { class: "section-head" }, "Live"), parts.liveStrip,
-        el("h2", { class: "section-head" }, "Codes and links"), parts.codes,
-        el("h2", { class: "section-head" }, "Team devices"), parts.devices,
-        el("h2", { class: "section-head" }, "Stage"), parts.stage,
-        el("h2", { class: "section-head" }, "Steps"), parts.steps,
-        el("h2", { class: "section-head" }, "Timer"), parts.timer,
-        el("h2", { class: "section-head" }, "Hotline"), parts.hotline,
-        el("h2", { class: "section-head" }, "Questions and requests"), parts.queue, parts.answered,
-        el("h2", { class: "section-head" }, "Live drafts"), parts.drafts,
-        el("h2", { class: "section-head" }, "Confidence poll"), parts.polls,
-        el("h2", { class: "section-head" }, "Inject"), parts.inject,
-        el("h2", { class: "section-head" }, "Notices"), parts.notices,
-        el("h2", { class: "section-head" }, "Branch"), parts.branch,
-        el("h2", { class: "section-head" }, "Adjudication"), parts.adjudication,
-        el("h2", { class: "section-head" }, "Claims"), parts.claims,
-        el("h2", { class: "section-head" }, "Assessment shifts"), parts.shifts,
-        el("h2", { class: "section-head" }, "AI review"), parts.ai,
-        el("h2", { class: "section-head" }, "Live system"), parts.live,
-        el("h2", { class: "section-head" }, "Model fallbacks"), parts.fallbacks,
-        el("h2", { class: "section-head" }, "Adversary move"), parts.adversary,
-        el("h2", { class: "section-head" }, "Assistant transcripts"), parts.transcripts,
-        el("h2", { class: "section-head" }, "Survey"), parts.survey,
-        el("h2", { class: "section-head" }, "Debrief reveal"), parts.reveal,
-        el("h2", { class: "section-head" }, "Settings"), parts.settings,
-        el("h2", { class: "section-head" }, "Exports"), parts.exports,
-        el("h2", { class: "section-head" }, "Close"), parts.close,
-        parts.debrief
+        el("p", { class: "kicker" }, "Facilitator console"), allTop, consoleNav(), parts.status, built.run.switcher, viewHolder
       ]));
-      var built = { parts: parts, views: {}, cardBoxes: {}, statuses: {}, timerLeft: null, sideClocks: {}, runningCommit: null };
+      built.run.layout(null);
       // The Timer card's remaining time is written in place, every second, so the card itself is
       // not redrawn by the countdown (the top-bar widget's count, and each side's own clock).
       onSecond(parts.timer, function () {
         if (built.timerLeft) built.timerLeft.textContent = timerLeftText(console_.session && console_.session.timer);
         Object.keys(built.sideClocks).forEach(function (side) { built.sideClocks[side](); });
+        if (built.runClock) built.runClock.textContent = timerLeftText(console_.session && console_.session.timer);
       });
       // The commit of the server answering now, beside the one that created the session.
       api("GET", "/api/health").then(function (h) { built.runningCommit = (h && h.commit) || null; }, function () { /* the poll reports the connection */ });
       return built;
     });
+    // The view or the tab given in the address of a page already open (a link, or Back).
+    if (viewArg || tabArg) { var wanted = consoleViewOf(id, viewArg, tabArg); ctx.run.select(wanted.view, wanted.tab); }
     setPoll(function (signal) {
       return api("GET", "/api/sessions/" + encodeURIComponent(id), undefined, { signal: signal }).then(function (session) {
         console_.session = session;
@@ -3849,7 +4042,7 @@
     "ai.max_tokens": { label: "Output limit per kind of call (tokens, thinking included)" },
     "ai.timeouts_s": { label: "Time limit per kind of call (seconds)" },
     "ai.chat_first_text_s": { label: "An answer with no text after this many seconds ends" },
-    "ai.fallbacks": { label: "Another model may answer a declined call", values: { "default": "Yes", off: "No" } },
+    "ai.fallbacks": { label: "Another model may answer a declined call (the refusal fallback)", values: { "default": "Yes", off: "No: one model for every answer" } },
     "ai.speed": { label: "Model speed", values: { standard: "Standard", fast: "Fast (twice the price)" } },
     "ai.panel_wait_s": { label: "Seconds a team waits for a live panel before the scripted one is served" },
     "ai.scripted_only_sides": { label: "Sides on scripted content only (no model calls)" },
@@ -3867,8 +4060,55 @@
     rfi_per_scenario: { label: "Requests for information per side (third-party messages count)" },
     third_party_enabled: { label: "Teams may send a message to a third party" },
     // Release review fixes (R-01, v:01).
-    statement_rule: { label: "What the other side observes of a public statement", values: { released: "The statement as released (none if declined or not sent)", tone: "The tone chosen on the decision form (sessions before 15 December 2026)" } }
+    statement_rule: { label: "What the other side observes of a public statement", values: { released: "The statement as released (none if declined or not sent)", tone: "The tone chosen on the decision form (sessions before 15 December 2026)" } },
+    // Rules and system (16 December 2026).
+    rfi_scope: { label: "What a suggested answer about the other side may draw on", values: { released: "Released turns only (never the turn in play)", in_play: "Released turns, and the turn in play once the asking side has completed it (sessions before 16 December 2026)" } },
+    reopen_play: { label: "Going back into play from the survey or the debrief", values: { before_answers: "From the survey only, with a reason, until the first survey answer or the debrief (a rehearsal: any time, with a reason)", forced: "Any time, with a reason (sessions before 16 December 2026)" } },
+    "ai.human_challenge_in_materials": { label: "The system is given the analysts' note and the red-team dissent (the team reads both either way)" },
+    "ai.card_in_materials": { label: "The system is given its own card (the card its team reads; sessions before 16 December 2026: not given)" },
+    turn_minutes_by_turn: { label: "A turn's own length, in minutes (optional; an empty turn uses the session's turn length)" },
+    steps_by_turn: { label: "A turn's own step times, in minutes (optional; an empty step uses the step times of the session)" },
+    // Team screen and Spring text (16 December 2026).
+    covert_rung_label: { label: "Teams are told which rung of their ladder the other side does not see" },
+    statement_tone_step: { label: "Where the tone of the public statement is asked", values: { statement: "With the statement (warn, reassure or neither)", decision: "On the decision form, as a lever (sessions before 16 December 2026)" } }
   };
+  // Console simplification (16 December 2026): the Settings card's groups in the Run view, in the order of
+  // the New session form's headings. A setting the server adds later falls under "Other settings".
+  var SETTING_GROUPS = [
+    ["The session and observers", ["rehearsal", "time_scale", "observer_scope", "writer_device", "follower_view", "follower_sees_questions", "seat_binding", "onboarding", "poll_mode", "counterfactual_rerun"]],
+    ["Timing", ["turns", "turn_minutes_by_turn", "step_minutes", "steps_by_turn", "timer_autostart", "on_timeout", "timeout_extend_minutes", "reopen_play"]],
+    ["Who decides and channels", ["authority", "december_fields", "main_reason_required", "statement_rule", "statement_tone_step", "covert_rung_label", "hotline", "rfi_per_scenario", "rfi_scope", "third_party_enabled"]],
+    ["The live system", ["assessment_mode", "dss_register"]]
+  ];
+  function settingGroupOf(key) {
+    for (var i = 0; i < SETTING_GROUPS.length; i++) if (SETTING_GROUPS[i][1].indexOf(key) >= 0) return i;
+    return /^ai\./.test(key) ? 3 : SETTING_GROUPS.length;
+  }
+  function settingGroupsNode(info, rows) {
+    var groups = SETTING_GROUPS.map(function (g) { return { title: g[0], rows: [] }; }).concat([{ title: "Other settings", rows: [] }]);
+    info.forEach(function (row, i) { groups[settingGroupOf(row.key)].rows.push(rows[i]); });
+    return el("div", { class: "screen settings-groups" }, groups.filter(function (g) { return g.rows.length; }).map(function (g) {
+      return el("section", { class: "settings-group" }, [el("h3", null, g.title), el("div", { class: "screen settings-list" }, g.rows)]);
+    }));
+  }
+
+  // Rules and system (16 December 2026, A6): a value that deserves a warning beside its control, on the
+  // New session form and on the Settings card.
+  var SETTING_WARNINGS = {
+    "ai.fallbacks": { "default": "Warning: with this on, another model may answer any call the configured model declines, so the session is no longer answered by one model throughout. Leave it off for research sessions. It takes effect only on a server that allows it (belfer-lab-setup fallbacks on)." }
+  };
+  // The warning line for a setting's control (a select): shown while the chosen value has a warning.
+  function settingWarning(key, control) {
+    var texts = SETTING_WARNINGS[key];
+    if (!texts || !control) return null;
+    var node = el("p", { class: "notice is-error setting-warning", "data-setting-warning": key, role: "status" });
+    function sync() { var text = texts[control.value]; node.textContent = text || ""; node.hidden = !text; }
+    control.addEventListener("change", sync);
+    sync();
+    return node;
+  }
+  // The keys of a by-turn map are turn numbers.
+  function mapKeyLabel(settingKey, k) { return /_by_turn$/.test(settingKey) && /^[1-9]$/.test(String(k)) ? "Turn " + k : String(k); }
   var SETTING_CHANGE = { always: "may change at any time", before_turn1: "may change until Turn 1 opens", never: "fixed when the session was created" };
 
   function settingLabel(key) { return (SETTING_LABELS[key] && SETTING_LABELS[key].label) || key; }
@@ -3879,7 +4119,15 @@
     if (value === null || value === undefined) return "—";
     // A list (sides set to scripted only) and a map (per kind of model call: effort, limits).
     if (Array.isArray(value)) return value.length ? value.join(", ") : "none";
-    if (typeof value === "object") return Object.keys(value).map(function (k) { return k + " " + value[k]; }).join(", ");
+    // Rules and system (A9): a map may be empty (an optional map with nothing set) and may hold maps.
+    if (typeof value === "object") {
+      var keys = Object.keys(value);
+      if (!keys.length) return "not set";
+      return keys.map(function (k) {
+        var v = value[k];
+        return mapKeyLabel(key, k) + " " + (v && typeof v === "object" ? "(" + Object.keys(v).map(function (j) { return j + " " + v[j]; }).join(", ") + ")" : v);
+      }).join(", ");
+    }
     return String(value);
   }
 
@@ -3887,15 +4135,18 @@
   // an enum, a number field for a number, and one of those per key for a map. read() returns
   // { value, changed, error }: for a map only the keys changed from `initial`.
   function settingControl(idBase, row, initial) {
-    function single(id, def, value, label) {
+    // `optional` (rules and system A9, a key of an optional map): the box may be empty, which reads as
+    // null (not set; the server removes the key).
+    function single(id, def, value, label, optional) {
       var control;
       if (def.type === "enum") control = el("select", { id: id }, (def.values || []).map(function (v) { return el("option", { value: v, selected: v === value }, settingValueText(row.key, v)); }));
       // WP4a: a map whose keys differ in type (hotline) names each key's type in `items`; a boolean is a tick box.
       else if (def.type === "boolean") control = el("input", { type: "checkbox", id: id, checked: value === true });
-      else control = el("input", { type: "number", id: id, min: String(def.min), max: String(def.max), step: def.integer ? "1" : "any", value: String(value) });
+      else control = el("input", { type: "number", id: id, min: String(def.min), max: String(def.max), step: def.integer ? "1" : "any", value: value === undefined || value === null ? "" : String(value) });
       function read() {
         if (def.type === "enum") return { value: control.value };
         if (def.type === "boolean") return { value: control.checked };
+        if (optional && control.value.trim() === "") return { value: null };
         var n = Number(control.value);
         if (control.value.trim() === "" || !isFinite(n) || n < def.min || n > def.max || (def.integer && n !== Math.round(n))) return { error: (label ? label + ": " : "") + (def.integer ? "a whole number" : "a number") + " from " + def.min + " to " + def.max + "." };
         return { value: n };
@@ -3903,28 +4154,41 @@
       return { control: control, read: read };
     }
     if (row.type === "map") {
-      var parts = (row.keys || []).map(function (k) {
-        var one = single(idBase + "-" + k, (row.items && row.items[k]) || row.item || {}, initial && initial[k], k);
-        return { key: k, one: one, node: UI.field(k, one.control) };
-      });
-      return {
-        row: row,
-        node: el("fieldset", { class: "setting-map" }, [el("legend", null, settingLabel(row.key))].concat(parts.map(function (p) { return p.node; }))),
-        read: function () {
-          var out = {}, changed = false;
-          for (var i = 0; i < parts.length; i++) {
-            var r = parts[i].one.read();
-            if (r.error) return { error: r.error };
-            if (r.value !== (initial && initial[parts[i].key])) { out[parts[i].key] = r.value; changed = true; }
+      // One field per key; a key whose item is itself a map (steps_by_turn) is a fieldset of its own.
+      // read() gives the keys changed from `initial` (null for a key emptied in an optional map).
+      var mapControl = function (idPrefix, def, init, legend) {
+        var parts = (def.keys || []).map(function (k) {
+          var kdef = (def.items && def.items[k]) || def.item || {};
+          var was = init && init[k] !== undefined ? init[k] : (def.optional ? null : undefined);
+          var name = mapKeyLabel(row.key, k);
+          if (kdef.type === "map") {
+            var sub = mapControl(idPrefix + "-" + k, kdef, init && init[k], name);
+            return { key: k, node: sub.node, read: sub.read };
           }
-          return { value: out, changed: changed };
-        }
+          var one = single(idPrefix + "-" + k, kdef, init && init[k], name, !!def.optional);
+          return { key: k, node: UI.field(name, one.control), read: function () { var r = one.read(); if (r.error) return r; return { value: r.value, changed: r.value !== was }; } };
+        });
+        return {
+          node: el("fieldset", { class: "setting-map" }, [el("legend", null, legend)].concat(parts.map(function (p) { return p.node; }))),
+          read: function () {
+            var out = {}, changed = false;
+            for (var i = 0; i < parts.length; i++) {
+              var r = parts[i].read();
+              if (r.error) return { error: r.error };
+              if (r.changed) { out[parts[i].key] = r.value; changed = true; }
+            }
+            return { value: out, changed: changed };
+          }
+        };
       };
+      var built = mapControl(idBase, row, initial, settingLabel(row.key));
+      return { row: row, node: built.node, read: built.read };
     }
-    var one = single(idBase, row, initial, null);
+    var one = single(idBase, row, initial, null, false);
+    var warning = settingWarning(row.key, one.control);
     return {
       row: row,
-      node: UI.field(settingLabel(row.key) + " (default " + settingValueText(row.key, row.default) + ")", one.control),
+      node: UI.field(settingLabel(row.key) + " (default " + settingValueText(row.key, row.default) + ")", one.control, warning ? { after: warning } : undefined),
       read: function () { var r = one.read(); if (r.error) return r; return { value: r.value, changed: r.value !== initial }; }
     };
   }
@@ -3959,6 +4223,14 @@
       ]);
     }, function () { /* the page's own requests report the connection */ });
     return wrap;
+  }
+
+  // The basis recorded on the server for sending session text to the model provider (rules and system,
+  // 16 December 2026): zdr, standard or none. A server from before the record says only whether zero
+  // data retention is confirmed.
+  function retentionBasis(s) {
+    if (s && (s.retentionBasis === "zdr" || s.retentionBasis === "standard" || s.retentionBasis === "none")) return s.retentionBasis;
+    return s && s.zdrConfirmed === true ? "zdr" : "none";
   }
 
   // The session header's model line (WP2b): the provider and model the session was created with,
@@ -4031,6 +4303,100 @@
     return adjudicate;
   }
 
+  // One side's record (or draft) for one turn, as the Live drafts card shows it: the heading, where the
+  // decision came from, the record, the computed alignment and the dissents. Used by Live drafts and by the
+  // Run view's folded earlier turns (Records).
+  function draftTurnNodes(s, side, tn) {
+    var sides = fshape.sides(s);
+    var out = [];
+    var sub = fshape.submission(s, side, tn);
+    var draft = sub ? (sub.record || sub) : fshape.draft(s, side, tn);
+    out.push(el("h3", null, "Turn " + tn + (sub && sub.record ? " — submitted" : " — draft")));
+    // WP3b: where the decision came from (decision_submitted.commit_source): the team, or the
+    // lock expiry under on_timeout.
+    if (sub && sub.record && sub.commit_source) out.push(el("p", { class: "commit-source" + (sub.commit_source === "team" ? " faint" : " notice"), "data-commit-source": sub.commit_source }, "Commit source: " + sub.commit_source + " (" + (COMMIT_SOURCES[sub.commit_source] || "") + ")"));
+    // Release review fixes (R-16): with the decision form's wording and the side's ladder, as the
+    // team's own review reads the record.
+    var si = sides[side] || {};
+    out.push(recordView({ content: { levers: s.levers || null, ladder: si.ladder || null, ladderBeside: si.ladderBeside || null, ladderNames: si.ladderNames || null } }, draft, { assessments: fshape.assessments(s, side, tn), statement: statementShown(sub, draft.statement), tone: toneShown(sub, draft) }));
+    // WP4b: the computed alignment (the console may show it; a team never sees it) and the dissents.
+    if (sub && sub.record) out.push(adjudicateUI().alignmentLine(!!(sides[side] && sides[side].hasAI), sub.dss_alignment || null, sub.dss_alignment_detail || null, true));
+    var dissents = (s.dissents && s.dissents[side] && s.dissents[side][String(tn)]) || [];
+    if (dissents.length) out.push(el("div", { class: "dissents", "data-side": side }, [el("p", { class: "small" }, dissents.length + " dissent" + (dissents.length === 1 ? "" : "s") + " recorded:"), UI.list(dissents.map(function (d) { return d.text; }))]));
+    return out;
+  }
+
+  // A stage move (POST advance), for the Stage card and the Run view's next action alike. `from` is the
+  // stage the caller was drawn for, so the server refuses the move (409 stage_changed) if another console
+  // has changed the stage since (audit section 9, item 7). opts: to, from, force, reason, status (the
+  // caller's status line), viewKey (its view, redrawn after a stage_changed refusal), anywayLabel and
+  // anywayYes (the override's wording; the Stage card's by default), openOverride (open the override's
+  // question at once, when the caller already said what is missing), done (after a move).
+  function stageAdvance(ctx, s, opts) {
+    var status = opts.status;
+    var to = opts.to;
+    var body = { to: to, from: opts.from };
+    if (opts.force) body.force = true;
+    if (opts.reason) body.reason = opts.reason;
+    api("POST", "/api/sessions/" + encodeURIComponent(s.id) + "/advance", body).then(function () { status.textContent = "Stage is now " + stageName(to) + "."; if (opts.done) opts.done(); pollNow(true); }, function (err) {
+      if (err.code === "stage_changed") {
+        status.textContent = "The stage was changed on another console. The page has been refreshed.";
+        if (opts.stageChanged) opts.stageChanged();
+        releaseView(ctx, opts.viewKey);
+        pollNow(true);
+        return;
+      }
+      status.textContent = "Could not change stage: " + err.message;
+      if (opts.force) return;
+      // The server refuses to leave a turn while a group's decision record or public statement
+      // is missing (unsubmitted), a condition-C output is unapproved (review_pending) or the
+      // simulated adversary's move is unapproved (adversary_pending); force: true overrides and
+      // is logged on stage_advanced. A move that has not been generated yet gets no override:
+      // generate it from the Adversary move section (on no record, once the turn is left).
+      if (err.code === "adversary_pending" && /has not been generated/.test(err.message || "")) {
+        // In a turn reopened after its report-back no statement can come (the server says so).
+        var noStatementComing = /no public statement can come/.test(err.message || "");
+        status.appendChild(el("span", null, " No override is offered here: use \"Generate the move now\" in the Adversary move section" + (opts.viewKey === "stage" ? " below" : " (The system)") + (noStatementComing ? ", then approve the move." : ", or wait for the group's statement, then approve the move.")));
+        return;
+      }
+      if (err.code === "unsubmitted" || err.code === "review_pending" || err.code === "adversary_pending") {
+        // All three refusals carry `missing` when a decision or statement is still missing, so
+        // the one override names everything it overrides.
+        var missing = err.body && err.body.missing;
+        var lead = opts.anywayQuestion || "Advance anyway?";
+        var question = err.code === "unsubmitted" ? missingQuestionText(s, missing, opts.from, lead)
+          : (missing && Object.keys(missing).length ? missingQuestionText(s, missing, opts.from, "Advance without that approval?") : "Advance without that approval? The override is recorded on the session.");
+        status.appendChild(el("span", null, " "));
+        var anyway = UI.confirmButton(opts.anywayLabel || "Advance anyway (recorded as an override)", question, function () { stageAdvance(ctx, s, Object.assign({}, opts, { force: true, openOverride: false })); }, { class: "btn-quiet", yesLabel: opts.anywayYes || null });
+        status.appendChild(anyway);
+        if (opts.openOverride) { var b = anyway.querySelector("button"); if (b) b.click(); }
+      }
+    });
+  }
+
+  // What is still missing, side by side, for the override prompt (the 409's `missing`).
+  function missingQuestionText(s, missing, from, lead) {
+    var lines = Object.keys(missing || {}).map(function (side) {
+      var what = (missing[side] || []).map(function (m) { return m === "decision" ? "no decision" : (m === "statement" ? "no public statement" : "no " + m); });
+      return fshape.sideName(s, side) + ": " + what.join(" and ");
+    });
+    var noDecisionT1 = from === "turn1" && Object.keys(missing || {}).some(function (side) { return (missing[side] || []).indexOf("decision") >= 0; });
+    return lead + " Still missing: " + (lines.length ? lines.join("; ") : "a submission") + ". The override is recorded on the session; what is missing stays missing in the data and nothing is fabricated." + (noDecisionT1 ? " For the branch, a side with no Turn 1 decision is read as holding every lever." : "");
+  }
+
+  // Console simplification: the Run view (lab/console-run.js), made once on first use.
+  var runView = null;
+  function runViewUI() {
+    if (!runView) runView = window.LabRunView({
+      el: el, UI: UI, api: api, fshape: fshape, store: store, renderIfChanged: renderIfChanged, releaseView: releaseView,
+      partStatus: partStatus, pollNow: pollNow, stageName: stageName, stageList: stageList, turnNumbers: turnNumbers,
+      isTurnStage: isTurnStage, turnOfStage: turnOfStage, stepLabel: stepLabel, timerLeftText: timerLeftText,
+      retentionBasis: retentionBasis, stageAdvance: stageAdvance, missingQuestionText: missingQuestionText,
+      draftTurnNodes: draftTurnNodes
+    });
+    return runView;
+  }
+
   function updateConsoleSession(ctx, s, ai, adj) {
     var id = s.id;
     var turn = fshape.turn(s);
@@ -4054,7 +4420,7 @@
     // The header says which code and which content the session runs on: the commit of the server
     // that created it (and of the server answering now, when that differs), the hash of its own
     // copy of the scenario, and the model it calls.
-    renderIfChanged(ctx, "head", [s.label, s.condition, s.mode, s.stage, fshape.provider(s), fshape.model(s), s.status, s.server_commit, s.contentHash, settings.rehearsal, ctx.runningCommit, s.servedModels, s.providerNow, s.zdrConfirmed], function (node) {
+    renderIfChanged(ctx, "head", [s.label, s.condition, s.mode, s.stage, fshape.provider(s), fshape.model(s), s.status, s.server_commit, s.contentHash, settings.rehearsal, ctx.runningCommit, s.servedModels, s.providerNow, s.zdrConfirmed, s.retentionBasis, settings["ai.fallbacks"]], function (node) {
       var created = s.server_commit || null;
       var commitText = created ? "server commit " + created : "server commit not recorded (session created before 14 December 2026)";
       if (ctx.runningCommit && created && ctx.runningCommit !== created) commitText += " (the server now runs " + ctx.runningCommit + ")";
@@ -4075,9 +4441,17 @@
         el("p", { class: "faint mono", id: "sessionIdentity" }, "Session " + s.id + (s.seed ? " · seed " + s.seed : "") + " · " + commitText + " · " + hashText),
         provider ? el("p", { class: "faint mono", id: "sessionModel" }, modelLine(s, provider)) : null,
         // Condition C and lab mode send participants' text to the model provider (not a model on
-        // the lab's own equipment): until the owner has set ZDR_CONFIRMED=1, say so in red.
-        (s.condition === "C" || s.mode === "lab") && s.zdrConfirmed !== true && provider !== "local"
-          ? el("div", { class: "notice is-error", id: "zdrWarning", role: "alert" }, el("strong", null, "Zero data retention is not confirmed. Do not run this session with participants."))
+        // the lab's own equipment): say so in red while the server holds no recorded basis for it
+        // (rules and system, 16 December 2026: zero data retention confirmed in writing, or the
+        // provider's standard terms under the ethics approval; belfer-lab-setup retention).
+        (s.condition === "C" || s.mode === "lab") && retentionBasis(s) === "none" && provider !== "local"
+          ? el("div", { class: "notice is-error", id: "retentionWarning", role: "alert" }, el("strong", null, "No basis is recorded for sending participants' text to the model provider (zero data retention, or the provider's standard terms under the ethics approval). Do not run this session with participants."))
+          : null,
+        // One model for every answer (A6): say so while the refusal fallback is switched on for an open session.
+        s.status !== "closed" && settings["ai.fallbacks"] === "default" && provider !== "local"
+          ? (s.providerNow && s.providerNow.fallbacks === "default"
+            ? el("div", { class: "notice is-error", id: "fallbackWarning", role: "alert", "data-active": "true" }, el("strong", null, "The refusal fallback is on for this session: another model may answer a call the configured model declines, so the session is not answered by one model throughout. Switch it off under Settings unless this session is an experiment that needs it."))
+            : el("div", { class: "notice", id: "fallbackWarning", role: "status", "data-active": "false" }, "The refusal fallback is switched on for this session (Settings), but it is not in use: this server does not allow it, or calls no hosted model. Switch it off under Settings to keep the record plain."))
           : null
       ]);
     });
@@ -4140,7 +4514,7 @@
     }
     var turnStates = isTurnStage(s.stage) && turn ? sideKeys.map(function (side) { return fshape.sideName(s, side) + ", Turn " + turn + ": " + sideTurnState(side, turn); }) : [];
 
-    renderIfChanged(ctx, "stage", [s.stage, s.status, s.ready, fshape.counts(s), s.aiReview, s.adversaryReview, fshape.branch(s).confirmed, turnStates, s.consentStatus, STAGES], function (node) {
+    renderIfChanged(ctx, "stage", [s.stage, s.status, s.ready, fshape.counts(s), s.aiReview, s.adversaryReview, fshape.branch(s).confirmed, turnStates, s.consentStatus, STAGES, s.playReopen || null, !!settings.rehearsal], function (node) {
       var index = STAGES.indexOf(s.stage);
       var next = index >= 0 && index < STAGES.length - 1 ? STAGES[index + 1] : null;
       var prev = index > 0 ? STAGES[index - 1] : null;
@@ -4148,51 +4522,13 @@
       // The stage this card was drawn for: sent as `from`, so the server refuses the move (409
       // stage_changed) if another console has changed the stage since (audit section 9, item 7).
       var drawnStage = s.stage;
-      function go(to, force, reason) {
-        var body = { to: to, from: drawnStage };
-        if (force) body.force = true;
-        if (reason) body.reason = reason;
-        api("POST", "/api/sessions/" + encodeURIComponent(id) + "/advance", body).then(function () { status.textContent = "Stage is now " + stageName(to) + "."; pollNow(true); }, function (err) {
-          if (err.code === "stage_changed") {
-            status.textContent = "The stage was changed on another console. The page has been refreshed.";
-            releaseView(ctx, "stage");
-            pollNow(true);
-            return;
-          }
-          status.textContent = "Could not change stage: " + err.message;
-          if (force) return;
-          // The server refuses to leave a turn while a group's decision record or public statement
-          // is missing (unsubmitted), a condition-C output is unapproved (review_pending) or the
-          // simulated adversary's move is unapproved (adversary_pending); force: true overrides and
-          // is logged on stage_advanced. A move that has not been generated yet gets no override:
-          // generate it from the Adversary move section (on no record, once the turn is left).
-          if (err.code === "adversary_pending" && /has not been generated/.test(err.message || "")) {
-            // In a turn reopened after its report-back no statement can come (the server says so).
-            var noStatementComing = /no public statement can come/.test(err.message || "");
-            status.appendChild(el("span", null, " No override is offered here: use \"Generate the move now\" in the Adversary move section below" + (noStatementComing ? ", then approve the move." : ", or wait for the group's statement, then approve the move.")));
-            return;
-          }
-          if (err.code === "unsubmitted" || err.code === "review_pending" || err.code === "adversary_pending") {
-            // All three refusals carry `missing` when a decision or statement is still missing, so
-            // the one override names everything it overrides.
-            var missing = err.body && err.body.missing;
-            var question = err.code === "unsubmitted" ? missingQuestion(missing, drawnStage, "Advance anyway?")
-              : (missing && Object.keys(missing).length ? missingQuestion(missing, drawnStage, "Advance without that approval?") : "Advance without that approval? The override is recorded on the session.");
-            status.appendChild(el("span", null, " "));
-            status.appendChild(UI.confirmButton("Advance anyway (recorded as an override)", question, function () { go(to, true); }, { class: "btn-quiet" }));
-          }
-        });
-      }
-      // What is still missing, side by side, for the override prompt (the 409's `missing`).
-      function missingQuestion(missing, from, lead) {
-        var lines = Object.keys(missing || {}).map(function (side) {
-          var what = (missing[side] || []).map(function (m) { return m === "decision" ? "no decision" : (m === "statement" ? "no public statement" : "no " + m); });
-          return fshape.sideName(s, side) + ": " + what.join(" and ");
-        });
-        var noDecisionT1 = from === "turn1" && Object.keys(missing || {}).some(function (side) { return (missing[side] || []).indexOf("decision") >= 0; });
-        return lead + " Still missing: " + (lines.length ? lines.join("; ") : "a submission") + ". The override is recorded on the session; what is missing stays missing in the data and nothing is fabricated." + (noDecisionT1 ? " For the branch, a side with no Turn 1 decision is read as holding every lever." : "");
-      }
-      var advance = next && next !== "closed" ? UI.confirmButton("Advance to " + stageName(next), "Advance the session to " + stageName(next) + "?", function () { go(next); }, { class: "btn-primary" }) : null;
+      function go(to, force, reason) { stageAdvance(ctx, s, { to: to, from: drawnStage, force: force, reason: reason, status: status, viewKey: "stage" }); }
+      // Rules and system (16 December 2026): in a session that is not a rehearsal, advancing to the survey
+      // ends play for both teams, and Control is asked to confirm exactly that.
+      var endsPlay = next === "survey" && !settings.rehearsal;
+      var advance = next && next !== "closed" ? UI.confirmButton("Advance to " + stageName(next), endsPlay
+        ? "Advance to the survey? This ends play for both teams: no turn can be played or changed after it. You can still come back, with a reason, until the first survey answer is in or the debrief is opened; after that play cannot be reopened in this session."
+        : "Advance the session to " + stageName(next) + "?", function () { go(next); }, { class: "btn-primary", yesLabel: endsPlay ? "End play for both teams" : null }) : null;
       // Back from a report-back reopens a turn whose report-back both teams have seen: the prompt
       // says so and takes an optional reason, logged on stage_advanced.
       var reopened = /^statements(\d)$/.exec(s.stage || "");
@@ -4202,7 +4538,24 @@
       // team has opened its Turn 2 assessment).
       var nextOpened = reopened && s.turnReleasedAt && s.turnReleasedAt[String(Number(reopened[1]) + 1)];
       var intoOpened = /^turn(\d)$/.exec(s.stage || "") && /^statements\d$/.test(prev || "");
-      var back = !prev ? null : nextOpened
+      // Rules and system (16 December 2026): at the survey, Back reopens play. The server says whether
+      // that is still possible (playReopen): while it is, Back takes a reason and is sent as a forced move
+      // (logged); once a survey answer is in or the debrief has been opened (a session that is not a
+      // rehearsal), the console says why instead of offering the button.
+      var reopen = s.playReopen || null;
+      var atSurvey = s.stage === "survey";
+      var back = !prev ? null : atSurvey && reopen && !reopen.allowed
+        ? el("p", { class: "muted small", id: "backRefused" }, "Back is not offered. " + (reopen.message || "Play cannot be reopened in this session."))
+        : atSurvey
+        ? UI.confirmButton("Back to " + stageName(prev), "Play has ended and the survey is open. Going back to " + stageName(prev) + " reopens play for both teams" + (reopen && reopen.rule === "before_answers" ? ": possible only because no survey answer is in and the debrief has not been opened" : "") + ". Give the reason; it is logged with the move.", function () {
+          var why = backReason ? backReason.value.trim() : "";
+          if (!why) { status.textContent = "Not moved: going back into play from the survey needs a reason."; return; }
+          go(prev, true, why);
+        }, {
+          class: "btn-quiet",
+          extra: function () { backReason = el("input", { type: "text", id: "backReason", maxlength: "300" }); return UI.field("Reason (required, logged with the move)", backReason); }
+        })
+        : nextOpened
         ? el("p", { class: "muted small", id: "backRefused" }, "Turn " + reopened[1] + " cannot be reopened: Turn " + (Number(reopened[1]) + 1) + " has already opened. Correct the record in the next report-back's narrative.")
         : intoOpened
         ? UI.confirmButton("Back to " + stageName(prev), "Go back one stage to " + stageName(prev) + "? " + stageName(s.stage) + " has already opened, so the turn before it cannot be reopened from there and its report-back cannot be published again; only the Turn 2 branch can still change, while no team has opened its Turn 2 assessment.", function () { go(prev); }, { class: "btn-quiet" })
@@ -4226,6 +4579,7 @@
         turnStates.length ? el("ul", { class: "bullets turn-states" }, turnStates.map(function (t) { return el("li", null, t); })) : null,
         el("p", { class: "muted" }, "Baseline answers received: " + counts.baseline + " · consent: " + counts.consented),
         (s.stage === "statements1" && !(fshape.branch(s).confirmed)) ? el("p", { class: "notice" }, "Confirm the branch below before advancing to Turn 2.") : null,
+        s.stage === "debrief" && reopen && !reopen.allowed ? el("p", { class: "muted small", id: "playEnded" }, "From the debrief, Back leads to the survey only. " + (reopen.message || "")) : null,
         el("div", { class: "actions" }, [back, advance]),
         status
       ]);
@@ -4338,22 +4692,7 @@
       sideKeys.forEach(function (side) {
         var card = el("div", { class: "card" }, [el("h3", null, fshape.sideName(s, side) + (sides[side] && sides[side].kind === "simulated" ? " (simulated)" : ""))]);
         var turns = turn ? [turn] : turnsOf;
-        turns.forEach(function (tn) {
-          var sub = fshape.submission(s, side, tn);
-          var draft = sub ? (sub.record || sub) : fshape.draft(s, side, tn);
-          card.appendChild(el("h3", null, "Turn " + tn + (sub && sub.record ? " — submitted" : " — draft")));
-          // WP3b: where the decision came from (decision_submitted.commit_source): the team, or the
-          // lock expiry under on_timeout.
-          if (sub && sub.record && sub.commit_source) card.appendChild(el("p", { class: "commit-source" + (sub.commit_source === "team" ? " faint" : " notice"), "data-commit-source": sub.commit_source }, "Commit source: " + sub.commit_source + " (" + (COMMIT_SOURCES[sub.commit_source] || "") + ")"));
-          // Release review fixes (R-16): with the decision form's wording and the side's ladder, as the
-          // team's own review reads the record.
-          var si = sides[side] || {};
-          card.appendChild(recordView({ content: { levers: s.levers || null, ladder: si.ladder || null, ladderBeside: si.ladderBeside || null, ladderNames: si.ladderNames || null } }, draft, { assessments: fshape.assessments(s, side, tn), statement: statementShown(sub, draft.statement) }));
-          // WP4b: the computed alignment (the console may show it; a team never sees it) and the dissents.
-          if (sub && sub.record) card.appendChild(adjudicateUI().alignmentLine(!!(sides[side] && sides[side].hasAI), sub.dss_alignment || null, sub.dss_alignment_detail || null, true));
-          var dissents = (s.dissents && s.dissents[side] && s.dissents[side][String(tn)]) || [];
-          if (dissents.length) card.appendChild(el("div", { class: "dissents", "data-side": side }, [el("p", { class: "small" }, dissents.length + " dissent" + (dissents.length === 1 ? "" : "s") + " recorded:"), UI.list(dissents.map(function (d) { return d.text; }))]));
-        });
+        turns.forEach(function (tn) { draftTurnNodes(s, side, tn).forEach(function (n) { card.appendChild(n); }); });
         node.appendChild(card);
       });
     });
@@ -4470,8 +4809,16 @@
             if (typeof sh.clamped === "number") notes.push("the moves' " + (sum > 0 ? "+" : "") + sum + " limited to " + (applied > 0 ? "+" : "") + applied);
             if (typeof sh.from === "number" && typeof sh.to === "number" && sh.from + applied !== sh.to) notes.push("held at " + sh.to + "% by the " + (sh.from + applied > sh.to ? "cap" : "floor"));
           }
-          block.appendChild(el("div", { class: "shift-side", "data-side": side }, [
-            el("p", null, [el("strong", null, fshape.sideName(s, side)), ": confidence " + startAt + "% → " + sh.to + "% (" + movedText + ")" + (notes.length ? " · " + notes.join(" · ") : "") + (sh.cell ? " · cell " + sh.cell : "") + (sh.source === "loop" && sh.released === false ? " · the Turn " + sh.fromTurn + " report-back was not released, so no move of the other side counted" : "")]),
+          // Rules and system (16 December 2026, A8 and A3): the card names the quantity the shift is on
+          // (the leading pathway's probability where the scenario's loop moves it; the panel then keeps
+          // the confidence the team was last served) and says "unchanged" where the figure did not move.
+          var lead = sh.target === "leading_pathway";
+          // Review fixes (16 December 2026): named by its pathway once another pathway reads higher.
+          var what = lead ? (sh.overtaken ? "probability of the pathway the figure follows" + (sh.label ? " (“" + sh.label + "”; no longer the highest reading)" : " (no longer the highest reading)") : "leading pathway’s probability" + (sh.label ? " (“" + sh.label + "”)" : "")) : "confidence";
+          var unchanged = typeof sh.to === "number" && sh.to === startAt;
+          if (lead && typeof sh.confidence === "number") notes.push("the panel’s confidence stays " + sh.confidence + "%, as last served");
+          block.appendChild(el("div", { class: "shift-side", "data-side": side, "data-target": sh.target || "confidence", "data-unchanged": unchanged ? "1" : "0" }, [
+            el("p", null, [el("strong", null, fshape.sideName(s, side)), ": " + what + (unchanged ? " unchanged at " + sh.to + "%" : " " + startAt + "% → " + sh.to + "% (" + movedText + ")") + (notes.length ? " · " + notes.join(" · ") : "") + (sh.cell ? " · cell " + sh.cell : "") + (sh.source === "loop" && sh.released === false ? " · the Turn " + sh.fromTurn + " report-back was not released, so no move of the other side counted" : "")]),
             inputs.length ? el("p", { class: "muted small shift-inputs" }, "Inputs: " + inputs.join("; ")) : null,
             line ? el("p", { class: "small shift-line" }, ["The team reads: \u201c", line, "\u201d"]) : null
           ]));
@@ -4634,7 +4981,8 @@
     // control, and a change is saved behind an inline confirmation (POST settings, logged as
     // session_updated). settingsInfo is the server's table: key, type, values or range, rule and
     // whether it may change now.
-    renderIfChanged(ctx, "settings", [settings, s.settingsInfo, s.status], function (node) {
+    var groupSettings = !!(ctx.run && ctx.run.view === "run");
+    renderIfChanged(ctx, "settings", [settings, s.settingsInfo, s.status, s.stepOverruns, groupSettings], function (node) {
       var info = Array.isArray(s.settingsInfo) && s.settingsInfo.length ? s.settingsInfo : Object.keys(settings).map(function (key) { return { key: key, change: "never", changeable: false }; });
       var status = partStatus(ctx, "settings");
       var controls = {};
@@ -4671,7 +5019,8 @@
         var shown = el("p", { class: "setting-value" }, [el("strong", null, settingValueText(key, value)), el("span", { class: "faint" }, " · " + rule)]);
         if (!control) return el("div", { class: "field setting-row" }, [el("div", { class: "label" }, settingLabel(key)), shown]);
         if (row.type === "boolean") return el("div", { class: "field setting-row" }, [el("label", { class: "choice", for: control.id }, [control, el("span", null, settingLabel(key))]), shown]);
-        return el("div", { class: "setting-row" }, [UI.field(settingLabel(key), control), shown]);
+        var warning = settingWarning(key, control);
+        return el("div", { class: "setting-row" }, [UI.field(settingLabel(key), control, warning ? { after: warning } : undefined), shown]);
       });
       function changes() {
         var out = {};
@@ -4712,8 +5061,12 @@
           return c.observer_scope === "both" ? el("p", { class: "notice", id: "settingsWarning" }, "Observers will then see both sides: an observer sitting with one team also sees the other side's drafts, brief and event history. Choose this only when no observer sits with a team, or for the debrief.") : null;
         }
       }) : null;
+      // Review fixes (16 December 2026): a turn whose step times add up to more than its own length.
+      var overruns = Array.isArray(s.stepOverruns) ? s.stepOverruns : [];
       UI.append(node, [
-        el("div", { class: "screen settings-list" }, rows),
+        overruns.length ? el("p", { class: "notice", id: "stepOverrunWarning" }, overruns.map(function (o) { return "Turn " + o.turn + " lasts " + o.turnMinutes + " minutes, but its step times add up to " + o.stepMinutes + "."; }).join(" ") + " The step guidance will promise more time than the clock gives. Shorten that turn's step times (A turn's own step times) or lengthen the turn.") : null,
+        // Console simplification: in the Run view the same rows, grouped under plain headings.
+        groupSettings ? settingGroupsNode(info, rows) : el("div", { class: "screen settings-list" }, rows),
         save ? el("div", { class: "actions" }, [save]) : el("p", { class: "muted" }, s.status === "closed" ? "The session is closed: its settings can no longer change." : "No setting can change at this stage."),
         status
       ]);
@@ -4778,6 +5131,9 @@
       var fake = { content: { sides: sides }, debrief: s.debrief };
       UI.append(node, [el("h2", { class: "section-head" }, "Debrief"), debriefView(fake, shape.debrief(fake))]);
     });
+
+    // Console simplification: the Run view's strip, next action, "Needs you", tabs and the place of every card.
+    ctx.run.update(s, ai, adj);
   }
 
   // What a record view shows as the public statement: "No public statement" when the group chose
@@ -5324,7 +5680,8 @@
       var instruction = (full.survey.scales && full.survey.scales.likert5 && full.survey.scales.likert5.instruction) || "Rate from 1 (Strongly Disagree) to 5 (Strongly Agree)";
       pack.appendChild(page(briefingKicker + " · Participant ____", "Survey", [el("p", { class: "lede" }, instruction.replace(/\.?$/, ".")), paperSurvey(full.survey.post, full.survey.scales, offerNa), paperSurvey(full.survey.written, full.survey.scales, false)]));
     }
-    return pack;
+    // Reading load: paper has no folds; every More detail and full text is printed open.
+    return UI.openFolds(pack);
   }
 
   // WP5 review fixes (brief 10.1): the facilitator's run sheet with timings, from the session's settings
@@ -5336,12 +5693,16 @@
     if (!pk || !pk.turns) return null;
     var m = pk.stepMinutes || {};
     var scale = pk.timeScale || 1;
-    var mins = function (k) { var v = Number(m[k]); return isFinite(v) ? Math.round(v * scale * 10) / 10 : 0; };
+    // Rules and system (A9): where a turn has its own step times or length, the sheet times that turn by them.
+    var turnNow = 1;
+    var mins = function (k) { var own = pk.stepMinutesByTurn && pk.stepMinutesByTurn[String(turnNow)]; var v = Number((own || m)[k]); return isFinite(v) ? Math.round(v * scale * 10) / 10 : 0; };
+    var clockOf = function (n) { var own = pk.turnMinutesByTurn && pk.turnMinutesByTurn[String(n)]; return own || pk.turnMinutes; };
     var clockAt = function (t) { var h = Math.floor(t / 60), mm = Math.round(t % 60); return (h ? h + " h " : "") + mm + " min"; };
     var rows = [];
     rows.push(["Before Turn 1", "Setup, then Briefing", "Teams join with their codes; phones consent and answer the opening questions; each team device reads the onboarding screen and the brief. Check the live strip: one writing device per team, phones connected."]);
     var at = 0;
     for (var n = 1; n <= pk.turns; n++) {
+      turnNow = n;
       var turnStart = at;
       rows.push(["T+" + clockAt(at), "Turn " + n + ": Situation (" + mins("situation") + " min)", "Advance to Turn " + n + (n === 1 ? "; start the clock if it does not start itself." : ". The clock starts by itself where set.")]);
       at += mins("situation");
@@ -5352,7 +5713,7 @@
       rows.push(["T+" + clockAt(at), "Turn " + n + ": Commit (" + mins("commit") + " min)", "A notice if needed (\u201cFive minutes to the decision\u201d). At zero the clock acts as set (on timeout: " + (pk.onTimeout || "saved").replace(/_/g, " ") + ")."]);
       at += mins("commit");
       rows.push(["T+" + clockAt(at), "Turn " + n + ": Report-back", "Adjudicate and publish the report-back" + (n < pk.turns ? (n === 1 ? "; confirm the Turn 2 branch; then advance to Turn " + (n + 1) + "." : "; then advance to Turn " + (n + 1) + ".") : "; then release the survey.")]);
-      if (pk.turnMinutes) rows[rows.length - 1][2] += " The turn's clock was set to " + pk.turnMinutes + " min (from T+" + clockAt(turnStart) + ").";
+      if (clockOf(n)) rows[rows.length - 1][2] += " The turn's clock was set to " + clockOf(n) + " min (from T+" + clockAt(turnStart) + ").";
     }
     rows.push(["After the last turn", "Survey, then Debrief", "Release the survey; phones answer it (it stays open through the debrief). In the debrief open the projector link and show each turn in order, then the claims."]);
     var table = el("table", { class: "run-sheet" }, [
@@ -5590,7 +5951,8 @@
         summary.className = "notice"; summary.textContent = "Running the checks.";
         var server = row("server", "Lab server");
         var provider = row("provider", "Model provider");
-        var zdr = row("zdr", "Zero data retention");
+        var oneModel = row("onemodel", "One model for every answer");
+        var retention = row("retention", "Data retention");
         var consent = row("consent", "Consent wording");
         var content = row("content", "Content files");
         var volume = row("volume", "Where the records are kept");
@@ -5605,27 +5967,40 @@
           var t1 = Date.now();
           var p = st.provider || {};
           server.set("pass", "Answering at " + API_BASE_LABEL() + " · version " + (st.version || "unknown") + " · commit " + (st.commit || "unknown") + " · " + (st.openSessions || 0) + " open session" + (st.openSessions === 1 ? "" : "s") + ".");
-          var fallbacksText = p.fallbacks === "off" ? "another model never answers a declined call (AI_FALLBACKS=off)" : "another model may answer a call the configured model declines (the provider's refusal fallback; set AI_FALLBACKS=off to stop it)";
-          if (!p.available) provider.set("fail", "The " + (p.mode || "model") + " provider is not available: " + (p.reason || "no reason given") + ".", "check the key and the server's log (journalctl -u belfer-lab -n 50), then belfer-lab-setup update.");
-          else if (p.mode === "mock") provider.set("fail", "The server runs the mock provider: no model is called, and sessions are rehearsals only (MOCK PROVIDER). " + (p.keyPresent ? "A key is set but AI_PROVIDER is mock." : "No API key is set."), "on the server, run belfer-lab-setup set-api-key, then belfer-lab-setup update, then run this page again (deploy/README.md, \"Going live with the model\").");
+          // Rules and system (16 December 2026, A7c): a command that changes a setting on the server
+          // (set-api-key, fallbacks, retention) restarts the lab server by itself; where a release has to be
+          // installed, the advice names it (belfer-lab-setup update <release>), since a plain update stops
+          // on a server pinned to a release.
+          if (!p.available) provider.set("fail", "The " + (p.mode || "model") + " provider is not available: " + (p.reason || "no reason given") + ".", "check the key (belfer-lab-setup set-api-key) and the server's log (journalctl -u belfer-lab -n 50). If the log names a missing package, install the release again: belfer-lab-setup update <release>.");
+          else if (p.mode === "mock") provider.set("fail", "The server runs the mock provider: no model is called, and sessions are rehearsals only (MOCK PROVIDER). " + (p.keyPresent ? "A key is set but AI_PROVIDER is mock." : "No API key is set."), "on the server, run belfer-lab-setup set-api-key (it saves the key and restarts the lab server by itself), then run this page again (deploy/README.md, \"Going live with the model\").");
           // Release review fixes (LIVE-11): where session material goes; anything but Anthropic's own API fails.
-          else if (p.mode === "anthropic" && p.baseHostOk === false) provider.set("fail", "Session material would go to " + (p.baseHost || "an unknown host") + ", not api.anthropic.com: ANTHROPIC_BASE_URL is set in the server's environment.", "remove ANTHROPIC_BASE_URL (and ANTHROPIC_AUTH_TOKEN) from /etc/belfer-lab/lab.env, then belfer-lab-setup update.");
-          else if (p.mode === "anthropic") provider.set(p.keyPresent ? "pass" : "fail", "Claude through Anthropic's API (" + (p.baseHost || "api.anthropic.com") + ") · configured model " + (p.model || "—") + " · " + fallbacksText + " · " + (p.keyPresent ? "a key is set" : "no key is set") + ".", p.keyPresent ? null : "on the server, run belfer-lab-setup set-api-key.");
+          else if (p.mode === "anthropic" && p.baseHostOk === false) provider.set("fail", "Session material would go to " + (p.baseHost || "an unknown host") + ", not api.anthropic.com: ANTHROPIC_BASE_URL is set in the server's environment.", "remove ANTHROPIC_BASE_URL (and ANTHROPIC_AUTH_TOKEN) from /etc/belfer-lab/lab.env, then restart the lab server (systemctl restart belfer-lab) and run belfer-lab-setup check.");
+          else if (p.mode === "anthropic") provider.set(p.keyPresent ? "pass" : "fail", "Claude through Anthropic's API (" + (p.baseHost || "api.anthropic.com") + ") · configured model " + (p.model || "—") + " · " + (p.keyPresent ? "a key is set" : "no key is set") + ".", p.keyPresent ? null : "on the server, run belfer-lab-setup set-api-key (it restarts the lab server by itself).");
           else provider.set("pass", "A " + p.mode + " model on the lab's own equipment · model " + (p.model || "—") + ".");
-          if (p.mode === "local") zdr.set("pass", "Not needed: the model runs on the lab's own equipment and no participant text leaves it.");
-          else if (st.zdrConfirmed) zdr.set("pass", "ZDR_CONFIRMED=1 is set: the owner has recorded that zero data retention is confirmed in writing for the project's Anthropic organisation. The server cannot check this itself.");
-          else zdr.set(p.mode === "mock" ? "warn" : "fail", "Zero data retention is not confirmed (ZDR_CONFIRMED is not set). Do not run a condition C or lab-mode session with participants.", "only once Anthropic has confirmed zero data retention in writing and the confirmation is in the ethics file, run belfer-lab-setup confirm-zdr on the server: it sets ZDR_CONFIRMED=1 and restarts the lab server (deploy/README.md, \"Going live with the model\").");
+          // One model for every answer (A6): the refusal fallback, in which another model answers a call
+          // the configured model declines, must be off on the server. A server from before the check
+          // reports only what its provider does (nothing on the mock).
+          var allowed = st.oneModel ? st.oneModel.fallbacks : (p.fallbacks === "default" ? "on" : (p.fallbacks === "off" ? "off" : null));
+          if (allowed === "off") oneModel.set("pass", "The refusal fallback is off on this server: every call is answered by the configured model" + (p.model && p.mode === "anthropic" ? " (" + p.model + ")" : "") + " or not at all. A call the model declines gets the in-world line (\"The assessment service is not responding\") and is logged; no other model answers.");
+          else if (allowed === "on") oneModel.set("fail", "The server allows the refusal fallback (AI_FALLBACKS is on): in a session that has it switched on, another model may answer a call the configured model declines, so the session is not answered by one model throughout.", "on the server, run belfer-lab-setup fallbacks off (it sets AI_FALLBACKS=off, restarts the lab server and runs the check), then run this page again.");
+          else oneModel.set("warn", "This server does not say whether it allows the refusal fallback (it runs a release from before this check).", "install the current release (belfer-lab-setup update <release>), then run belfer-lab-setup fallbacks off.");
+          // Data retention (A7): the basis the owner has recorded for sending session text to the provider.
+          var basis = st.retention && st.retention.basis ? st.retention.basis : (st.zdrConfirmed ? "zdr" : "none");
+          if (p.mode === "local") retention.set("pass", "Not needed: the model runs on the lab's own equipment and no participant text leaves it.");
+          else if (basis === "zdr") retention.set("pass", "Recorded basis: zero data retention. The owner has recorded that the provider has confirmed zero data retention in writing for the project's organisation, and that the confirmation is in the ethics file (belfer-lab-setup retention zdr). The server cannot check this itself.");
+          else if (basis === "standard") retention.set("pass", "Recorded basis: the provider's standard terms. The owner has recorded that the ethics approval and the consent wording say the provider's standard terms apply to what participants type (belfer-lab-setup retention standard). The server cannot check this itself.");
+          else retention.set(p.mode === "mock" ? "warn" : "fail", "No basis is recorded for sending participants' text to the model provider. Do not run a condition C or lab-mode session with participants.", "on the server, run one of: belfer-lab-setup retention zdr (once the provider has confirmed zero data retention in writing and the confirmation is in the ethics file), or belfer-lab-setup retention standard (if the ethics approval and the consent wording say the provider's standard terms apply). Either asks for yes and restarts the lab server by itself (deploy/README.md, \"Going live with the model\").");
           var c = st.consent || {};
-          consent.set(c.loaded ? "pass" : "fail", c.loaded ? "The approved consent wording is loaded." : "No approved consent wording is loaded: participants cannot record consent.", c.loaded ? null : "put Jim's approved wording in lab-server/content/consent.json (or CONSENT_TEXT in the server's environment), then belfer-lab-setup update.");
+          consent.set(c.loaded ? "pass" : "fail", c.loaded ? "The approved consent wording is loaded." : "No approved consent wording is loaded: participants cannot record consent.", c.loaded ? null : "the approved wording is added to the release (lab-server/content/consent.json) and installed on the server with belfer-lab-setup update <release>.");
           var cp = st.contentProblems || { count: 0, errors: 0 };
           content.set(cp.errors ? "fail" : (cp.count ? "warn" : "pass"), cp.count ? cp.count + " problem" + (cp.count === 1 ? "" : "s") + " in the content files (" + cp.errors + " error" + (cp.errors === 1 ? "" : "s") + "; a file with an error is skipped)." : "Every content file loaded without a problem.", cp.count ? "see the banner on the Sessions page for the file and the place of each problem." : null);
           var mount = st.dataDir ? st.dataDir.separateMount : null;
-          volume.set(mount === true ? "pass" : "warn", mount === true ? "The records are on a separate mount: the attached volume, encrypted at rest." : (mount === false ? "The records are on the server's own disk, not on an attached volume." : "The server could not tell whether the records are on a separate mount."), mount === true ? null : "for research data, attach a volume and run belfer-lab-setup update; belfer-lab-setup check reports where the records are.");
+          volume.set(mount === true ? "pass" : "warn", mount === true ? "The records are on a separate mount: the attached volume, encrypted at rest." : (mount === false ? "The records are on the server's own disk, not on an attached volume." : "The server could not tell whether the records are on a separate mount."), mount === true ? null : "for research data, attach a volume, then run belfer-lab-setup update <release> with the release the server runs (it moves the records onto the volume); belfer-lab-setup check reports where the records are.");
           var offset = st.serverTime ? Math.round((Date.parse(st.serverTime) - (t0 + t1) / 2) / 1000) : null;
           clock.set("pass", offset === null ? "The server did not report its time." : "This device's clock is " + (Math.abs(offset) <= 1 ? "in step with the server's" : Math.abs(offset) + " s " + (offset > 0 ? "behind" : "ahead of") + " the server's") + ". Every countdown runs from the server's clock, so nothing needs to be set.");
         }, function (err) {
-          server.set("fail", "GET /api/preflight failed: " + err.message, err.status === 404 ? "the server predates the pre-flight routes: belfer-lab-setup update." : "check that the lab server is running: belfer-lab-setup check.");
-          ["provider", "zdr", "consent", "content", "volume", "clock"].forEach(function (k) { rows[k].set("fail", "Not checked: the server did not answer."); });
+          server.set("fail", "GET /api/preflight failed: " + err.message, err.status === 404 ? "the server predates the pre-flight routes: install the current release (belfer-lab-setup update <release>)." : "check that the lab server is running: belfer-lab-setup check.");
+          ["provider", "onemodel", "retention", "consent", "content", "volume", "clock"].forEach(function (k) { rows[k].set("fail", "Not checked: the server did not answer."); });
         }).then(function () {
           chat.set("running", "Calling the model.");
           reasoning.set("running", "Waiting for the short answer first.");
@@ -5640,7 +6015,7 @@
               if (!r.ok) return target.set("fail", "The call failed (" + (r.error && r.error.code) + (r.error && r.error.category ? ", category " + r.error.category : "") + "): " + ((r.error && r.error.message) || "") + " " + describe(r), r.error && r.error.code === "timeout" ? "the model is too slow from here: try again; if it persists, raise the time limits under Advanced or put sides on scripted only." : "check the key, the account's limits and the server's log (journalctl -u belfer-lab -n 50).");
               if (r.provider === "mock") return target.set("warn", "The mock answered: no model was called. " + describe(r), "set the Anthropic key (Model provider, above).");
               var other = configured && r.model && r.model !== configured;
-              if (other || r.fallback_served) return target.set("warn", "A different model served this call than the one configured (" + configured + "): " + describe(r), "the provider's refusal fallback answered; decide with Jim and Peter whether AI_FALLBACKS should be off for research sessions.");
+              if (other || r.fallback_served) return target.set("warn", "A different model served this call than the one configured (" + configured + "): " + describe(r), "this check asks for no refusal fallback, so no other model should answer: compare AI_MODEL in /etc/belfer-lab/lab.env with the model id served, run belfer-lab-setup model-check on the server, and do not run a session with participants until it is explained.");
               // Release review fixes (LIVE-5): a toy prompt of a few dozen tokens: its time is a connectivity check only.
               if (kind === "chat" && r.ttft_ms != null && r.ttft_ms > FIRST_TEXT_TARGET_MS) return target.set("warn", "Slow even on this short connectivity check (a prompt of a few dozen tokens): " + describe(r), "run the check again; if it stays slow, consider effort low for answers (Advanced) or fast speed.");
               if (kind === "chat") return target.set("pass", "Connectivity check: " + describe(r) + " A real answer carries 5,000 to 7,000 tokens of materials: judge the three-second target on a condition C rehearsal's own answers (ai.csv ttft_ms).");
@@ -5668,7 +6043,7 @@
             var serverFirst = last.server_first_text_ms;
             var lag = browserFirst !== null && serverFirst != null ? browserFirst - serverFirst : null;
             var measured = "First text in this browser after " + secondsText(browserFirst) + " (the server had it after " + secondsText(serverFirst) + "); complete after " + secondsText(total) + " in " + chunks + " piece" + (chunks === 1 ? "" : "s") + "; served model " + ((last.measurement && last.measurement.model) || "—") + ".";
-            if (lag !== null && lag > 2000) return stream.set("warn", measured + " The first words reached this browser " + secondsText(lag) + " after the server sent them: something between is holding the stream.", "check that deploy/Caddyfile is installed (compression off and immediate flushing for the stream routes): belfer-lab-setup update.");
+            if (lag !== null && lag > 2000) return stream.set("warn", measured + " The first words reached this browser " + secondsText(lag) + " after the server sent them: something between is holding the stream.", "check that deploy/Caddyfile is installed (compression off and immediate flushing for the stream routes): belfer-lab-setup update <release> installs it again.");
             if (browserFirst !== null && browserFirst > FIRST_TEXT_TARGET_MS) return stream.set("warn", measured + " Slower than the brief's three seconds.", "run it again; if it stays slow, see the model checks above.");
             stream.set(last.measurement && last.measurement.provider === "mock" ? "warn" : "pass", measured + (last.measurement && last.measurement.provider === "mock" ? " (The mock answered: no model was called.)" : ""));
           }, function (err) {
@@ -5860,7 +6235,7 @@
             // Release review fixes (R-16): read with the decision form's wording and the side's own ladder,
             // as the team's own review reads it (the rung's label, goal, factors, main reason, "only if").
             var asTeam = { content: { levers: (me.content && me.content.levers) || null, ladder: v.ladder || null, ladderBeside: v.ladderBeside || null, ladderNames: v.ladderNames || null } };
-            card.appendChild(recordView(asTeam, sub ? (sub.record || sub) : draft, { assessments: a, statement: statementShown(sub, draft.statement) }));
+            card.appendChild(recordView(asTeam, sub ? (sub.record || sub) : draft, { assessments: a, statement: statementShown(sub, draft.statement), tone: toneShown(sub, draft) }));
             var dis = (v.dissents && v.dissents[String(tn)]) || [];
             if (dis.length) card.appendChild(el("div", { class: "dissents", "data-side": side }, [el("p", { class: "small" }, dis.length + " dissent" + (dis.length === 1 ? "" : "s") + " recorded:"), UI.list(dis.map(function (d) { return d.text; }))]));
           });
@@ -5891,7 +6266,10 @@
     if (auth.token() && auth.role() === "facilitator") return "#console";
     return "#";
   }
+  // The sign-in the page was last drawn for (the pageshow handler below compares it).
+  var routedToken = null;
   function route() {
+    routedToken = auth.token();
     var parsed = parseHash(location.hash);
     if (topHome) topHome.setAttribute("href", homeHash(parsed));
     // WP5b: a projector link (#projector=<key>): the key goes into this tab's sessionStorage and out of
@@ -5936,6 +6314,37 @@
     }
     renderGate();
   }
+
+  // Console simplification (16 December 2026): the Escalation Lab link in the top bar leaves the lab. From
+  // the facilitator's console it signs Control out first (the server forgets the token, POST /api/signout,
+  // and the tab forgets it), so Back lands on the code box and a console left open on a shared laptop asks
+  // for the code again. A team terminal, a phone, an observer and the projector keep their sign-in: the
+  // link simply leaves. A click that opens the link in a new tab or window signs nothing out.
+  var elLink = document.querySelector(".topbar .el-link");
+  if (elLink) elLink.addEventListener("click", function (e) {
+    if (e.defaultPrevented || e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+    if (!auth.token() || auth.role() !== "facilitator") return;
+    var parsed = parseHash(location.hash);
+    if (parsed.path === "projector" || parsed.params.projector) return;
+    e.preventDefault();
+    // Review fixes (R6): text typed in the console and not sent is lost on leaving; ask once first.
+    var views = (current.ctx && current.ctx.views) || {};
+    var edited = Object.keys(views).some(function (k) { var v = views[k]; return v && v.node && v.snapshot && document.body.contains(v.node) && viewEdited(v); });
+    if (edited && !window.confirm("Leave and sign out? Text you have typed and not sent will be lost.")) return;
+    var href = elLink.href;
+    setPoll(null);
+    var leave = function () {
+      auth.signOut();
+      // The lab's own address without the console's path: Back shows the code box.
+      try { history.replaceState(null, "", location.pathname + location.search); } catch (err) { /* the address stays; the gate still shows */ }
+      location.assign(href);
+    };
+    api("POST", "/api/signout", {}).then(leave, leave);
+  });
+  // A page restored from the browser's back-forward cache is drawn again only when the sign-in changed
+  // while it was away (after the link above, nobody is signed in: the code box). Review fixes (R5): a team
+  // terminal or a phone that kept its sign-in keeps its page as it was, with any text typed and not sent.
+  window.addEventListener("pageshow", function (e) { if (e.persisted && auth.token() !== routedToken) { current.key = null; route(); } });
 
   window.addEventListener("hashchange", route);
   route();

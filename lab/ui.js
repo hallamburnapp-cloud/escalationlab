@@ -60,6 +60,61 @@
     return node;
   }
 
+  // Reading load (16 December 2026): essentials and detail. A brief, a card, an evidence item and a
+  // note may keep part of their text behind a fold; the server sends the first part as it always did
+  // and the rest as `detail`.
+  //
+  // detailLines: what one heading shows behind its fold. `essentials` are the heading's lines on the
+  // first screen; in `detail` a string is a further line, and { of, text } continues the essential
+  // line at position `of` (from 1), which the fold then shows in full (the sentence the team has read,
+  // followed by what continues it), so nothing behind the fold reads out of context.
+  function detailLines(essentials, detail) {
+    var first = Array.isArray(essentials) ? essentials : (essentials === null || essentials === undefined || essentials === "" ? [] : [essentials]);
+    var more = Array.isArray(detail) ? detail : (detail === null || detail === undefined ? [] : [detail]);
+    var continued = {};
+    var further = [];
+    more.forEach(function (d) {
+      if (d && typeof d === "object" && typeof d.of === "number") {
+        var text = String(d.text === null || d.text === undefined ? "" : d.text).trim();
+        if (!text) return;
+        if (first[d.of - 1] !== undefined) (continued[d.of - 1] = continued[d.of - 1] || []).push(text);
+        else further.push(text);
+      } else {
+        var line = String(d === null || d === undefined ? "" : d).trim();
+        if (line) further.push(line);
+      }
+    });
+    var out = [];
+    first.forEach(function (line, i) { if (continued[i]) out.push(String(line).trim() + " " + continued[i].join(" ")); });
+    return out.concat(further);
+  }
+
+  // fold: a part of a screen that is closed until it is opened ("More detail", an evidence item's
+  // "Full text"). It stays as the reader left it when the screen is drawn again (by opts.key, in this
+  // page's memory only), and calls opts.onOpen each time it is opened, so the opening can be logged.
+  var foldOpen = {};
+  function fold(label, body, opts) {
+    opts = opts || {};
+    var d = el("details", { class: "more-detail" + (opts.className ? " " + opts.className : "") }, [el("summary", null, label), el("div", { class: "details-body" }, body)]);
+    Object.keys(opts.attrs || {}).forEach(function (k) { d.setAttribute(k, opts.attrs[k]); });
+    // A fold drawn open (as the reader left it, or opts.open) is not an opening: its toggle event is
+    // skipped, so only a reader's own press is logged.
+    if (opts.open || (opts.key && foldOpen[opts.key])) { d._quiet = true; d.open = true; }
+    d.addEventListener("toggle", function () {
+      if (d._quiet) { d._quiet = false; if (d.open) return; }
+      if (opts.key) foldOpen[opts.key] = d.open;
+      if (d.open && opts.onOpen) opts.onOpen();
+    });
+    return d;
+  }
+
+  // Every fold inside a node drawn open, without counting as an opening (the printed pack: paper has
+  // no folds, so it carries the essentials and the detail in full).
+  function openFolds(node) {
+    Array.prototype.forEach.call(node.querySelectorAll("details.more-detail"), function (d) { if (!d.open) { d._quiet = true; d.open = true; } });
+    return node;
+  }
+
   // A labelled key/value block for read-only records.
   function recordRow(key, value) {
     var empty = value === null || value === undefined || value === "" || (Array.isArray(value) && value.length === 0);
@@ -587,6 +642,7 @@
 
   window.UI = {
     el: el, append: append, clear: clear, paras: paras, list: list, recordRow: recordRow,
+    detailLines: detailLines, fold: fold, openFolds: openFolds,
     wordCount: wordCount, announce: announce, confirmButton: confirmButton,
     field: field, mmss: mmss, createTimer: createTimer,
     qrMatrix: qrMatrix, qrSvg: qrSvg, qrBlock: qrBlock
