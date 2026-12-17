@@ -209,6 +209,18 @@
     return wrap;
   }
 
+  // Small items (S3): a number of the session's minutes, and what it is on the clock where the session has a
+  // time scale (a rehearsal): "26 minutes (13 on the clock at time scale 0.5)". At time scale 1, or with no
+  // scale, the words are as they always were ("26 minutes"; review SR-5: "1 minutes" too, as before, since
+  // the screens wrote n + " minutes"; only a line with a time scale, which is new, says "1 minute").
+  function scaledNumber(x) { return String(Math.round(x * 100) / 100); }
+  function onClock(n, scale) {
+    scale = Number(scale);
+    if (!scale || scale === 1 || !isFinite(Number(n))) return "";
+    return " (" + scaledNumber(Number(n) * scale) + " on the clock at time scale " + scale + ")";
+  }
+  function minutesText(n, scale) { var c = onClock(n, scale); return n + (c && Number(n) === 1 ? " minute" : " minutes") + c; }
+
   // Format seconds as m:ss.
   function mmss(seconds) {
     seconds = Math.max(0, Math.round(seconds));
@@ -246,6 +258,10 @@
         node.className = "topbar-item topbar-timer mono";
         node.hidden = true;
         if (labelNode) labelNode.hidden = true;
+        // Small items (17 December 2026, S7a): the screen-reader line goes with the clock, so a page with
+        // no clock (a report-back, the closed screen) never keeps "1 minute remaining." for a reader to meet.
+        if (liveNode && liveNode.textContent) liveNode.textContent = "";
+        lastMinuteAnnounced = null;
         return;
       }
       node.hidden = false;
@@ -657,7 +673,7 @@
     el: el, append: append, clear: clear, paras: paras, list: list, recordRow: recordRow,
     detailLines: detailLines, fold: fold, openFolds: openFolds,
     wordCount: wordCount, announce: announce, confirmButton: confirmButton,
-    field: field, mmss: mmss, createTimer: createTimer,
+    field: field, mmss: mmss, onClock: onClock, minutesText: minutesText, createTimer: createTimer,
     qrMatrix: qrMatrix, qrSvg: qrSvg, qrBlock: qrBlock
   };
 })();

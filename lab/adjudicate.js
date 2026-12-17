@@ -51,7 +51,7 @@
         var published = !!(rb && !rb.withdrawn && adj.released);
         // WP4 review fixes: a withdrawn report-back holds the session until it is published again; a
         // published one is withdrawn before its turn is reopened (Back).
-        var stateText = published ? "Published at " + clock(rb.publishedAt) + ". To reopen Turn " + turn + " (Back), withdraw it first, and publish it again once the turn is complete." : (rb && rb.withdrawn ? "Withdrawn at " + clock(rb.withdrawn.at) + " (" + rb.withdrawn.reason + "). Publish it again below: the session cannot move on past Report-back " + turn + " until you do." : (adj.released ? "Released by the stage advance, without a narrative; publishing now stores what each side reads." : "Not yet published."));
+        var stateText = published ? "Published at " + clock(rb.publishedAt) + ". To reopen Turn " + turn + " (Back), withdraw it first, and publish it again once the turn is complete." : (rb && rb.withdrawn ? "Withdrawn at " + clock(rb.withdrawn.at) + " (" + rb.withdrawn.reason + "). Publish it again below: the session cannot move on past Report-back " + turn + " until you do." : (adj.released ? "The teams already see this report-back: the stage advance released it, without a narrative. Publish adds your narrative and any prepared event, and stores exactly what each side reads." : "Not yet published."));
         node.appendChild(el("p", { "data-adj-turn": turn }, [el("strong", null, "Turn " + turn + " report-back: "), stateText, " Authority: " + (adj.authority === "team_advises" ? "the team advises (leadership may act differently)." : "the team decides.")]));
 
         // Console polish (D1): what Control acts on comes first (each side's narrative, Preview, Publish); each

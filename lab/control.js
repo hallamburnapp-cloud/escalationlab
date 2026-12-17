@@ -253,7 +253,7 @@
         var inDebrief = s.stage === "debrief" && s.status !== "closed";
         var p = r.projector && !r.projector.revokedAt ? r.projector : null;
         if (!inDebrief) {
-          node.appendChild(el("p", { class: "muted" }, "In the debrief stage, open a projector link here and show the reveal section by section: each turn, both sides side by side, then the claims. The link works only during the debrief."));
+          node.appendChild(el("p", { class: "muted" }, "In the debrief stage, open a projector link here and show the reveal on the projector section by section: each turn, both sides side by side, then the claims. The team screens show the whole debrief at once. The link works only during the debrief."));
         } else {
           var open = UI.confirmButton(p ? "Open a new projector link" : "Open a projector link", p ? "Open a new projector link? The current one stops working at once." : "Open a projector link? It shows only the sections you release, and never any individual answer.", function () {
             api("POST", sessionPath(s) + "/projector", {}).then(function (res) {
@@ -281,8 +281,10 @@
         var next = sections.filter(function (x) { return !x.released; })[0] || null;
         node.appendChild(el("ul", { class: "bullets reveal-sections" }, sections.map(function (sec) {
           var waits = !sec.released && next && next.id !== sec.id;
+          // Small items (S6, 8): the separator only before a word, never dangling before a button.
+          var showable = !sec.released && inDebrief && !waits;
           return el("li", { "data-section": sec.id }, [
-            el("strong", null, sectionName(sec.id)), " · ",
+            el("strong", null, sectionName(sec.id)), showable ? " " : " · ",
             sec.released ? el("span", { class: "badge is-teal" }, "On the projector since " + utc(sec.released))
               : (!inDebrief ? el("span", { class: "faint" }, "not shown")
                 : (waits ? el("span", { class: "faint" }, "after " + sectionName(next.id))

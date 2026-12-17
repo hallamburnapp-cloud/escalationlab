@@ -613,6 +613,9 @@
     debrief: function (me) { return me.debrief ? normaliseDebrief(me, me.debrief) : null; },
     consent: function (me) { return !!me.consent; },
     consentText: function (me) { return shape.session(me).consentText || ""; },
+    // Small items (S1): the server's rehearsal stand-in for the consent wording ({ heading, text, button }),
+    // present only in a rehearsal while no approved wording is loaded.
+    consentStandIn: function (me) { return shape.session(me).consentStandIn || null; },
     injects: function (turn) { return (turn && (turn.injects || [])) || []; },
     // WP3a/WP3b: the side's step in the open turn (or the turn whose report-back is out), and the
     // session's stage list.
@@ -1199,7 +1202,7 @@
         var consented = !!(store.get("consent." + shape.session(next).id) || shape.consent(next));
         UI.clear(facts);
         [["Your side", shape.sideName(next)],
-         ["Turn length", t && t.turnMinutes ? t.turnMinutes + " minutes" : "Set by the facilitator"],
+         ["Turn length", t && t.turnMinutes ? UI.minutesText(t.turnMinutes, t.timeScale) : "Set by the facilitator"],
          ["Table consent", consented ? "Recorded" : "Not yet recorded"],
          ["Phones joined", String(people.consented || 0) + (people.baseline ? " (" + people.baseline + " ready)" : "")]
         ].forEach(function (row) { facts.appendChild(el("div", null, [el("dt", null, row[0]), el("dd", null, row[1])])); });
@@ -3021,16 +3024,43 @@
       var box = el("input", { type: "checkbox", id: "consentBox" });
       var error = el("div", { class: "notice is-error", role: "alert" });
       var button = el("button", { type: "button", class: "btn btn-primary" }, "I consent");
-      function fill(t) {
+      var tickCard = el("div", { class: "card" }, [el("label", { class: "choice", for: "consentBox" }, [box, el("span", null, "I have read the information above and I agree to take part.")]), error, el("div", { class: "actions" }, [button])]);
+      // Small items (S1): in a rehearsal with no approved wording loaded, the server's stand-in takes the
+      // wording's place, with one button to carry on and no tick box; it is recorded as the stand-in.
+      var standIn = null;
+      var standError = el("div", { class: "notice is-error", role: "alert" });
+      var standButton = el("button", { type: "button", class: "btn btn-primary", id: "consentStandInGo" });
+      var standCard = el("div", { class: "card", hidden: true }, [standError, el("div", { class: "actions" }, [standButton])]);
+      function fill(t, stand) {
         UI.clear(holder);
-        holder.appendChild(el("h2", null, "Consent"));
-        if (t) holder.appendChild(UI.paras(t));
-        else holder.appendChild(el("div", { class: "notice is-error", role: "alert" }, "The consent text for this session has not been supplied. Please ask the facilitator before continuing."));
+        standIn = !t && stand ? stand : null;
+        holder.classList.toggle("consent-stand-in", !!standIn);
+        if (standIn) {
+          holder.setAttribute("id", "consentStandIn");
+          if (standIn.kicker) holder.appendChild(el("p", { class: "kicker" }, standIn.kicker));
+          holder.appendChild(el("h2", null, standIn.heading));
+          holder.appendChild(el("div", { class: "notice" }, UI.paras(standIn.text)));
+          standButton.textContent = standIn.button;
+        } else {
+          holder.removeAttribute("id");
+          holder.appendChild(el("h2", null, "Consent"));
+          if (t) holder.appendChild(UI.paras(t));
+          else holder.appendChild(el("div", { class: "notice is-error", role: "alert" }, "The consent text for this session has not been supplied. Please ask the facilitator before continuing."));
+        }
+        tickCard.hidden = !!standIn;
+        standCard.hidden = !standIn;
         box.disabled = !t;
         button.disabled = !t;
       }
-      fill(text);
-      if (!text) loadForms().then(function (forms) { if (forms.consentText) fill(forms.consentText); }).catch(function () { /* placeholder stays */ });
+      fill(text, shape.consentStandIn(me));
+      if (!text) loadForms().then(function (forms) { if (forms.consentText || forms.consentStandIn) fill(forms.consentText || "", forms.consentStandIn || null); }).catch(function () { /* placeholder stays */ });
+      standButton.addEventListener("click", function () {
+        standButton.disabled = true;
+        api("POST", "/api/participant/consent", { participant: pid, consented: true, standIn: true }).then(function () {
+          store.set(participantKey("consent"), "1");
+          renderParticipantStage(participant.me || me);
+        }, function (err) { standError.textContent = err.message; standButton.disabled = false; });
+      });
       button.addEventListener("click", function () {
         if (!box.checked) { error.textContent = "Tick the box to confirm you consent."; return; }
         button.disabled = true;
@@ -3044,7 +3074,8 @@
         el("p", { class: "kicker" }, "Participant " + pid),
         el("h1", null, "Before you take part"),
         holder,
-        el("div", { class: "card" }, [el("label", { class: "choice", for: "consentBox" }, [box, el("span", null, "I have read the information above and I agree to take part.")]), error, el("div", { class: "actions" }, [button])])
+        tickCard,
+        standCard
       ]));
     });
   }
@@ -4329,14 +4360,15 @@
         ? "Sent to " + fshape.sideName(s, x.side) + " at " + String(x.at).slice(11, 19) + " UTC: \u201c" + x.text + "\u201d" + (typeof x.secondsLeft === "number" ? " (" + UI.mmss(x.secondsLeft) + " left on its clock)" : "")
         // Verification fixes (B6): each reason the server records for a notice not sent has its own sentence.
         : x.reason === "committed"
-        ? "Not sent to " + fshape.sideName(s, x.side) + ": it had already committed when its " + x.mark + "-minute mark came (" + String(x.skippedAt || "").slice(11, 19) + " UTC)."
-        : "Not sent to " + fshape.sideName(s, x.side) + ": its " + x.mark + "-minute mark had already passed when the server checked (" + String(x.skippedAt || "").slice(11, 19) + " UTC).");
+        ? "Not sent to " + fshape.sideName(s, x.side) + ": it had already committed when its " + x.mark + "-minute mark" + UI.onClock(x.mark, (s.timer || {}).timeScale) + " came (" + String(x.skippedAt || "").slice(11, 19) + " UTC)."
+        : "Not sent to " + fshape.sideName(s, x.side) + ": its " + x.mark + "-minute mark" + UI.onClock(x.mark, (s.timer || {}).timeScale) + " had already passed when the server checked (" + String(x.skippedAt || "").slice(11, 19) + " UTC).");
     }))]);
   }
   function timeMarksText(s) {
     var v = (s.settings || {}).time_notices || {};
     var marks = [v.first_minutes, v.second_minutes].filter(function (m) { return typeof m === "number" && m > 0; });
-    return marks.length ? marks.join(" and ") + " minutes" : "the marks set";
+    var scale = (s.timer || {}).timeScale;
+    return marks.length ? marks.join(" and ") + " minutes" + (UI.onClock(1, scale) ? " (" + marks.map(function (m) { return String(Math.round(m * scale * 100) / 100); }).join(" and ") + " on the clock at time scale " + scale + ")" : "") : "the marks set";
   }
 
   function restoreEffect(entry) {
@@ -4690,7 +4722,7 @@
         return el("li", { class: i < index ? "is-done" : (i === index ? "is-current" : ""), "aria-current": i === index ? "step" : null }, stageName(st));
       }));
       UI.append(node, [
-        s.consentStatus && !s.consentStatus.present ? el("div", { class: "notice is-error" }, "No consent text is configured on the lab server (its content/consent.json file, or CONSENT_TEXT in its environment). Participants cannot record consent until it is supplied.") : el("span"),
+        s.consentStatus && !s.consentStatus.present ? (s.consentStatus.standIn ? el("div", { class: "notice", id: "consentStandInNote" }, "No consent wording is installed on the lab server: in this rehearsal the phones show the rehearsal stand-in in its place, and nothing entered on them is research data.") : el("div", { class: "notice is-error" }, "No consent text is configured on the lab server (its content/consent.json file, or CONSENT_TEXT in its environment). Participants cannot record consent until it is supplied.")) : el("span"),
         el("p", null, ["Current stage: ", el("strong", null, stageName(s.stage)), " · ", turnsOf.length + " turns"]),
         stageListNode,
         el("ul", { class: "bullets" }, ready),
@@ -4745,7 +4777,7 @@
     var tSides = t.sides || {};
     var undo = Array.isArray(s.timerUndo) ? s.timerUndo : [];
     var lastUndo = undo.length ? undo[undo.length - 1] : null;
-    renderIfChanged(ctx, "timer", [t.turnMinutes, t.expiry, !!t.running, !!t.paused, t.turn, t.startedAt, t.endsAt, !!(t.expired || t.expiredAt), s.stage, groupSides.map(function (k) { var v = tSides[k] || {}; return [v.extraSeconds, v.endsAt, !!v.expired]; }), lastUndo && [lastUndo.action, lastUndo.at], undo.length, s.status, s.timeNotices || null], function (node) {
+    renderIfChanged(ctx, "timer", [t.turnMinutes, t.timeScale || 1, t.expiry, !!t.running, !!t.paused, t.turn, t.startedAt, t.endsAt, !!(t.expired || t.expiredAt), s.stage, groupSides.map(function (k) { var v = tSides[k] || {}; return [v.extraSeconds, v.endsAt, !!v.expired]; }), lastUndo && [lastUndo.action, lastUndo.at], undo.length, s.status, s.timeNotices || null], function (node) {
       // Review fixes (16 December 2026, F5): what Control typed in the three fields survives the redraw
       // that follows a clock action (released views redraw whatever they hold), until the action that
       // uses it succeeds. Before, an amount typed just after Start was put back to 5 by that redraw.
@@ -4754,8 +4786,17 @@
       var extend = el("input", { type: "number", id: "timerExtend", min: "1", max: "60", value: typed.extend != null ? typed.extend : "5" });
       var extendSide = el("select", { id: "timerExtendSide" }, [el("option", { value: "" }, "Both sides")].concat(groupSides.map(function (k) { return el("option", { value: k }, fshape.sideName(s, k) + " only"); })));
       if (typed.side != null && groupSides.indexOf(typed.side) >= 0) extendSide.value = typed.side;
-      minutes.addEventListener("input", function () { typed.minutes = minutes.value; });
-      extend.addEventListener("input", function () { typed.extend = extend.value; });
+      // Small items (S3): in a rehearsal with a time scale, what the typed minutes are on the clock.
+      var minutesClock = el("p", { class: "muted small", id: "timerMinutesClock" });
+      var extendClock = el("p", { class: "muted small", id: "timerExtendClock" });
+      function clockLines() {
+        minutesClock.textContent = UI.onClock(1, t.timeScale) && Number(minutes.value) > 0 ? UI.minutesText(Number(minutes.value), t.timeScale) + "." : "";
+        extendClock.textContent = UI.onClock(1, t.timeScale) && Number(extend.value) > 0 ? UI.minutesText(Number(extend.value), t.timeScale) + "." : "";
+        minutesClock.hidden = !minutesClock.textContent; extendClock.hidden = !extendClock.textContent;
+      }
+      clockLines();
+      minutes.addEventListener("input", function () { typed.minutes = minutes.value; clockLines(); });
+      extend.addEventListener("input", function () { typed.extend = extend.value; clockLines(); });
       extendSide.addEventListener("change", function () { typed.side = extendSide.value; });
       var status = partStatus(ctx, "timer");
       var DONE = { start: "Timer started.", stop: "Timer stopped.", extend: "Timer extended.", pause: "Timer paused.", resume: "Timer resumed." };
@@ -4769,6 +4810,8 @@
           if (action === "start") delete typed.minutes;
           if (action === "extend") { delete typed.extend; delete typed.side; }
           status.textContent = action === "restore" ? "Clock restored: the last change (" + (lastUndo ? lastUndo.action : "") + ") is undone, logged as a correction." : (action === "extend" && side ? "Timer extended for " + fshape.sideName(s, side) + "." : DONE[action]);
+          // Small items (S3): in a rehearsal with a time scale, how much the clock was given or set to.
+          if ((action === "extend" || action === "start") && mins !== undefined && UI.onClock(1, t.timeScale)) status.textContent = status.textContent.replace(/\.$/, "") + ": " + UI.minutesText(mins, t.timeScale) + ".";
           releaseView(ctx, "timer"); pollNow(true);
         }, function (err) { status.textContent = "Timer: " + err.message; });
       }
@@ -4810,7 +4853,7 @@
         el("p", null, "State: " + (t.paused ? "paused" : (t.running ? "running" : (t.expired ? "expired" : "stopped"))) + " · expiry rule: " + (t.expiry || "flag") + (settings.on_timeout && t.expiry === "lock" ? " · at the lock: " + settingValueText("on_timeout", settings.on_timeout) : "") + (t.endsAt ? " · ends " + t.endsAt.replace("T", " ").slice(0, 19) + " UTC" : "")),
         el("p", null, ["Remaining: ", ctx.timerLeft]),
         groupSides.length > 1 || groupSides.some(function (k) { return (tSides[k] || {}).extraSeconds; }) ? el("ul", { class: "bullets side-clocks" }, sideRows) : null,
-        el("div", { class: "grid-2" }, [UI.field("Turn length (minutes)", minutes), el("div", { class: "grid-2" }, [UI.field("Extend by (minutes)", extend), UI.field("Extend for", extendSide)])]),
+        el("div", { class: "grid-2" }, [UI.field("Turn length (minutes)", minutes, { after: minutesClock }), el("div", { class: "grid-2" }, [UI.field("Extend by (minutes)", extend, { after: extendClock }), UI.field("Extend for", extendSide)])]),
         el("div", { class: "actions" }, t.running || t.paused ? [pause, ext, stop, restore, start] : [start, pause, stop, ext, restore]),
         inTurn ? null : el("p", { class: "muted small" }, "The clock runs during a turn. When a turn opens for the first time it starts by itself (setting timer_autostart)."),
         timeNoticesNode(s),
@@ -5164,6 +5207,55 @@
         var warning = settingWarning(key, control);
         return el("div", { class: "setting-row" }, [UI.field(settingLabel(key), control, warning ? { after: warning } : undefined), shown]);
       });
+      // Review SR-6 (small items S3): in a session with a time scale, a timing setting typed in the session's
+      // minutes says under it what each value is on the clock, following what is typed. At time scale 1 no
+      // line is added. Review R2-6: the scale is the one typed in this card's time scale field while it is
+      // there and valid (the saved one otherwise), and the lines follow it as it is typed.
+      var savedScale = Number(settings.time_scale) || 1;
+      var scaleControl = controls.time_scale && controls.time_scale.control ? controls.time_scale.control : null;
+      var scaleNow = function () {
+        if (scaleControl) {
+          var typed = Number(scaleControl.value);
+          if (String(scaleControl.value).trim() !== "" && isFinite(typed) && typed > 0) return typed;
+        }
+        return savedScale;
+      };
+      var clockUpdates = [];
+      if (savedScale !== 1 || scaleControl) info.forEach(function (row, i) {
+        if (["turn_minutes_by_turn", "step_minutes", "steps_by_turn", "timeout_extend_minutes"].indexOf(row.key) < 0 || !rows[i]) return;
+        var line = el("p", { class: "faint small setting-clock", id: "settingClock-" + row.key });
+        var update = function () {
+          var clockScale = scaleNow();
+          var inputs = rows[i].querySelectorAll('input[type="number"]');
+          var parts = [];
+          if (clockScale === 1) { /* no line at time scale 1 */ }
+          else if (inputs.length) Array.prototype.forEach.call(inputs, function (input) {
+            var n = Number(input.value);
+            if (input.value.trim() === "" || !isFinite(n) || n <= 0) return;
+            if (row.type !== "map") { parts.push(UI.minutesText(n, clockScale)); return; }
+            var label = rows[i].querySelector('label[for="' + input.id + '"]');
+            var set = input.closest("fieldset");
+            var outer = set && set.parentNode && set.parentNode.closest ? set.parentNode.closest("fieldset") : null;
+            var legend = outer && set.querySelector("legend") ? set.querySelector("legend").textContent + ", " : "";
+            parts.push(legend + (label ? label.textContent : "") + ": " + UI.minutesText(n, clockScale));
+          });
+          else {
+            var flat = function (v, prefix) {
+              if (typeof v === "number") parts.push((prefix ? prefix + ": " : "") + UI.minutesText(v, clockScale));
+              else if (v && typeof v === "object") Object.keys(v).forEach(function (k) { flat(v[k], (prefix ? prefix + ", " : "") + mapKeyLabel(row.key, k)); });
+            };
+            flat(settings[row.key], "");
+          }
+          line.textContent = parts.length ? parts.join("; ") + "." : "";
+          // The line is in the card only while it says something (at time scale 1, none).
+          if (parts.length && line.parentNode !== rows[i]) rows[i].appendChild(line);
+          else if (!parts.length && line.parentNode) line.parentNode.removeChild(line);
+        };
+        rows[i].addEventListener("input", update);
+        update();
+        clockUpdates.push(update);
+      });
+      if (scaleControl && clockUpdates.length) scaleControl.addEventListener("input", function () { clockUpdates.forEach(function (f) { f(); }); });
       function changes() {
         var out = {};
         Object.keys(controls).forEach(function (key) {
@@ -5263,6 +5355,8 @@
         el("h3", null, "Delete session"),
         el("p", null, "Deleting removes this session from the server: its records, its event log, its own copy of the scenario and the sign-ins made with its codes. The server keeps only the session's id and the time of deletion. Exports already downloaded are copies and must be deleted separately. This cannot be undone."),
         UI.field("Type the session id (" + id + ") to delete it", typed),
+        // Small items (S6, 7).
+        el("p", { class: "muted small", id: "deleteNote" }, "Typing the id is the confirmation: Delete session then deletes the session at once, with no further question, and it cannot be restored."),
         el("div", { class: "actions" }, [remove]),
         deleteStatus
       ]);

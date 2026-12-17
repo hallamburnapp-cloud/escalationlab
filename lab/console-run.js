@@ -62,6 +62,9 @@
       var keys = Object.keys(sides).length ? Object.keys(sides) : Object.keys(fshape.codes(s).sides);
       return keys.filter(function (k) { return !(sides[k] && sides[k].kind === "simulated"); });
     }
+    // Small items (S1): the line that, in a rehearsal, stands where "No consent text is configured …" stands
+    // in any other session (also on the Stage card).
+    var CONSENT_STAND_IN_LINE = "No consent wording is installed on the lab server: in this rehearsal the phones show the rehearsal stand-in in its place, and nothing entered on them is research data.";
     function plural(n, one, many) { return n + " " + (n === 1 ? one : (many || one + "s")); }
     function listWords(items) { return items.length <= 1 ? items.join("") : items.slice(0, -1).join(", ") + " and " + items[items.length - 1]; }
 
@@ -185,7 +188,8 @@
         var notReady = sides.filter(function (k) { return !fshape.ready(s, k); }).map(function (k) { return fshape.sideName(s, k); });
         return { kind: "advance", to: next, label: notReady.length ? "Open " + core.stageName(next) + " anyway" : "Open " + core.stageName(next),
           question: (notReady.length ? listWords(notReady) + (notReady.length === 1 ? " has" : " have") + " not pressed Ready. Open " + core.stageName(next) + " anyway?" : "Open " + core.stageName(next) + " for " + teamsWord(s) + "?") + outstanding(s),
-          yesLabel: notReady.length ? "Open anyway" : "Open " + core.stageName(next),
+          // Small items (S6, 3): with every team ready the confirmation reads Confirm, as for every other stage move.
+          yesLabel: notReady.length ? "Open anyway" : null,
           text: notReady.length ? "Not ready yet: " + listWords(notReady) + ". You can open the turn anyway." : (sides.length === 1 ? "The team has pressed Ready." : "Both teams have pressed Ready.") };
       }
       if (m && m[1] === "turn") {
@@ -218,8 +222,10 @@
         if (branchNeeded(s, t)) {
           var b = fshape.branch(s);
           var hasSuggestion = b.suggested && Object.keys(b.suggested).length;
-          return { kind: "card", card: "branch", buttons: ["Confirm branch", "Re-confirm branch"], label: "Confirm the branch", disabled: !hasSuggestion,
-            text: hasSuggestion ? "Turn 2 opens from the cells confirmed here. The suggestion and its rule are below; change a cell only for a reason you can give. Then publish the report-back." : "The branch suggestion is not ready yet: it appears once both sides' Turn 1 is in." };
+          return { kind: "card", card: "branch", buttons: ["Confirm branch", "Re-confirm branch"], label: "Check the branch", disabled: !hasSuggestion,
+            // Small items (S6, 4): the press opens the one question, the Branch card's "Confirm these cells for
+            // Turn 2?", so the button does not itself read as a confirmation.
+            text: hasSuggestion ? "Turn 2 opens from the cells confirmed here. The suggestion and its rule are below; change a cell only for a reason you can give. Check the branch asks one question, which confirms the cells. Then publish the report-back." : "The branch suggestion is not ready yet: it appears once both sides' Turn 1 is in." };
         }
         if (!reportBackOut(s, t)) return { kind: "card", card: "adjudication", buttons: ["Publish the report-back"], label: "Publish the report-back",
           text: "Each side reads its report-back once it is published. Below: add a narrative or a prepared event if needed, press Preview to read exactly what each side will see, then publish." };
@@ -240,7 +246,8 @@
       }
       if (s.stage === "debrief") return { kind: "close", label: "Close the session",
         question: "Close this session? All group and observer codes stop working; every terminal and phone will show 'This session has closed'. Tell the room first. Exports remain available.",
-        text: "Show the reveal section by section from the Debrief reveal card below. Download the exports (Export and close) before you close: closing stops every code." };
+        // Small items (S6, 8): the team screens show the whole debrief at once; only the projector goes by section.
+        text: "The team screens show the whole debrief at once. The projector goes section by section: show each from the Debrief reveal card below. Download the exports (Export and close) before you close: closing stops every code." };
       return { kind: "none", label: "No next action", text: "" };
     }
 
@@ -296,11 +303,46 @@
         var c = fshape.counts(s);
         if (c.survey < c.consented) out.push({ key: "sv", text: (c.consented - c.survey) + " of " + c.consented + " surveys are still outstanding.", button: "Survey counts", part: "survey" });
       }
+      // Small items (S2): calls of this session answered by a model other than the session's own (the
+      // refusal fallback's, or another configured or served model), one line per side and turn. Marked seen,
+      // a line stays away while its count stands; a new call for that side and turn brings it back. The mark
+      // is kept for this console's browser tab (otherCallsSeen).
+      otherModelCalls(s).forEach(function (g) {
+        if (g.calls <= otherCallsSeen(s, g.side, g.turn)) return;
+        out.push({ key: "om:" + g.side + ":" + g.turn, text: sideName(g.side) + " · Turn " + g.turn + ": " + plural(g.calls, "model call") + " answered by a model other than the session's own (" + g.models.join(", ") + "). A session in which another model answered is not a research session.", button: "Model fallbacks", part: "fallbacks", seen: { side: g.side, turn: g.turn, calls: g.calls } });
+      });
       // The header's warnings (kept under Settings in this view). Console polish (D5): the missing retention
       // basis is a banner at the top of the page (retentionNeeded), not an item that waits for Control.
       var provider = fshape.provider(s);
       if (s.status !== "closed" && s.settings && s.settings["ai.fallbacks"] === "default" && s.providerNow && s.providerNow.fallbacks === "default" && provider !== "local") out.push({ key: "fb", text: "The refusal fallback is on: another model may answer a call the configured model declines.", button: "Settings", part: "settings" });
-      if (s.consentStatus && !s.consentStatus.present && s.status !== "closed") out.push({ key: "cs", text: "No consent text is configured on the lab server: participants cannot record consent.", button: "Stage", part: "stage" });
+      // Small items (S1): in a rehearsal the phones use the server's stand-in, so nothing waits for Control
+      // (needsNotes says so, uncounted); in any other session the line stays as it was.
+      if (s.consentStatus && !s.consentStatus.present && !s.consentStatus.standIn && s.status !== "closed") out.push({ key: "cs", text: "No consent text is configured on the lab server: participants cannot record consent.", button: "Stage", part: "stage" });
+      return out;
+    }
+
+    // Small items (S2): the session's calls answered by another model, grouped by side and turn, in order.
+    function otherModelCalls(s) {
+      var ai = s.ai || {};
+      var all = [].concat(ai.servedByOtherModel || [], ai.servedByFallback || []);
+      var groups = {}, order = [];
+      all.forEach(function (x) {
+        if (!x || !x.side) return;
+        var k = x.side + ":" + x.turn;
+        if (!groups[k]) { groups[k] = { side: x.side, turn: String(x.turn), calls: 0, models: [] }; order.push(k); }
+        groups[k].calls++;
+        var m = x.model || "model not named";
+        if (groups[k].models.indexOf(m) < 0) groups[k].models.push(m);
+      });
+      return order.map(function (k) { return groups[k]; });
+    }
+    function otherCallsSeenKey(s, side, turn) { return "otherModelSeen." + s.id + "." + side + "." + turn; }
+    function otherCallsSeen(s, side, turn) { return Number(core.store.get(otherCallsSeenKey(s, side, turn))) || 0; }
+
+    // Lines shown with "Needs you" that wait for nothing from Control, so they are not counted.
+    function needsNotes(s) {
+      var out = [];
+      if (s.consentStatus && !s.consentStatus.present && s.consentStatus.standIn && s.status !== "closed") out.push({ key: "csr", text: CONSENT_STAND_IN_LINE });
       return out;
     }
 
@@ -567,6 +609,22 @@
       R.layout = layout;
       R.update = function (s, ai, adj) {
         R.lastS = s;
+        // Small items (S6, 6): after "Answer" from Needs you, once that request is no longer waiting (answered
+        // here or on another console), the console goes back to the tab it came from by itself, with a line
+        // saying so. Leaving the Messages tab first cancels it.
+        var back = R.answerReturn;
+        if (back) {
+          var waiting = ((s.queue && s.queue.items) || []).some(function (i) { return i.type === "request" && i.id === back.id; });
+          if (R.view !== "run" || R.tab !== "messages") R.answerReturn = null;
+          else if (!waiting) {
+            R.answerReturn = null;
+            select("run", back.tab, { user: true });
+            var st = core.partStatus(ctx, "next");
+            st.textContent = "Answer sent. Back on the " + (TAB_IDS[back.tab] ? TAB_IDS[back.tab].label : "Run") + " tab.";
+            R.keepNextStatus = "answered";
+            var nb = document.getElementById("nextAction"); if (nb) nb.focus({ preventScroll: true });
+          }
+        }
         // All controls shows none of the Run view's own parts: they are drawn while the Run view is shown
         // (switching views asks for a fresh poll at once).
         if (R.view === "run") { banner(ctx, s); strip(ctx, s); nextAction(ctx, s); needs(ctx, s, ai); earlier(ctx, s); notesNote(ctx); tabCounts(R, s, ai); R.markCut(); }
@@ -644,7 +702,7 @@
       var retentionSeen = retentionNeeded(s) && ctx.run.bannerHidden;
       var narrow = !!(window.matchMedia && window.matchMedia("(max-width: 600px)").matches);
       core.renderIfChanged(ctx, "strip", [s.label, s.id, fshape.scenarioLabel(s), s.scenario && s.scenario.status, s.condition, s.mode, provider, fshape.mockBadge(s), !!settings.rehearsal, s.status, s.stage,
-        [t.turnMinutes, !!t.running, !!t.paused, t.endsAt, !!(t.expired || t.expiredAt)], lines, sim, differ.map(function (k) { var v = tSides[k]; return [k, v.extraSeconds, v.endsAt, !!v.running, !!v.paused, v.remainingSeconds, !!v.expired]; }), retentionSeen, narrow], function (node) {
+        [t.turnMinutes, t.timeScale || 1, !!t.running, !!t.paused, t.endsAt, !!(t.expired || t.expiredAt)], lines, sim, differ.map(function (k) { var v = tSides[k]; return [k, v.extraSeconds, v.endsAt, !!v.running, !!v.paused, v.remainingSeconds, !!v.expired]; }), retentionSeen, narrow], function (node) {
         var status = core.partStatus(ctx, "strip");
         var inTurn = core.isTurnStage(s.stage) && s.status !== "closed";
         function act(action, body, done) {
@@ -653,7 +711,7 @@
         var clockButtons = [];
         if (inTurn && !t.endsAt) { var start = el("button", { type: "button", class: "btn btn-small" }, "Start the clock"); start.addEventListener("click", function () { act("start", { minutes: t.turnMinutes || 15 }, "Timer started."); }); clockButtons.push(start); }
         if (inTurn && (t.paused || (t.running && !t.expiredAt))) { var pause = el("button", { type: "button", class: "btn btn-small", id: "runPause" }, t.paused ? "Resume" : "Pause"); pause.addEventListener("click", function () { act(t.paused ? "resume" : "pause", null, t.paused ? "Timer resumed." : "Timer paused."); }); clockButtons.push(pause); }
-        if (inTurn && t.endsAt) { var ext = el("button", { type: "button", class: "btn btn-small", id: "runExtend" }, "Add 5 minutes"); ext.addEventListener("click", function () { act("extend", { minutes: 5 }, "Timer extended by 5 minutes" + (groupSides(s).length > 1 ? " for both sides." : ".")); }); clockButtons.push(ext); }
+        if (inTurn && t.endsAt) { var ext = el("button", { type: "button", class: "btn btn-small", id: "runExtend" }, "Add 5 minutes" + UI.onClock(5, t.timeScale)); ext.addEventListener("click", function () { act("extend", { minutes: 5 }, "Timer extended by " + UI.minutesText(5, t.timeScale) + (groupSides(s).length > 1 ? " for both sides." : ".")); }); clockButtons.push(ext); }
         ctx.runClock = el("strong", { class: "mono", id: "runClock" }, core.timerLeftText(t));
         // Console polish (D10): where a side has its own extra time, its own clock beside the turn clock.
         var sideClockNodes = differ.map(function (k) {
@@ -848,21 +906,42 @@
 
     function needs(ctx, s, ai) {
       var items = s.status === "closed" ? [] : needsItems(s, ai);
-      ctx.parts.needs.hidden = !items.length;
-      core.renderIfChanged(ctx, "needs", [items], function (node) {
+      var notes = needsNotes(s);
+      ctx.parts.needs.hidden = !items.length && !notes.length;
+      core.renderIfChanged(ctx, "needs", [items, notes], function (node) {
+        notes.forEach(function (n) { node.appendChild(el("p", { class: "muted run-needs-note", "data-note": n.key }, n.text)); });
         if (!items.length) return;
         var status = core.partStatus(ctx, "needs");
         node.appendChild(el("h2", { class: "section-head", id: "needsHead" }, "Needs you (" + items.length + ")"));
         node.appendChild(el("ul", { class: "run-needs-list" }, items.map(function (i) {
           var go = el("button", { type: "button", class: "btn btn-small" }, i.button);
-          go.addEventListener("click", function () { ctx.run.jump(i.part, i.selector); });
+          go.addEventListener("click", function () {
+            var from = ctx.run.tab;
+            ctx.run.jump(i.part, i.selector);
+            // Small items (S6, 6): an answer sent from here returns the console to the tab it came from.
+            if (/^q:/.test(i.key) && ctx.run.tab === "messages" && from !== "messages") ctx.run.answerReturn = { id: i.key.slice(2), tab: from };
+          });
           var extend = null;
           if (i.extend) {
-            extend = UI.confirmButton("Give " + fshape.sideName(s, i.extend) + " 5 more minutes", "Give " + fshape.sideName(s, i.extend) + " five more minutes on its clock? Logged as a clock change; Restore the last change (Timer) undoes it.", function () {
+            var scaleNote = UI.onClock(5, (s.timer || {}).timeScale);
+            extend = UI.confirmButton("Give " + fshape.sideName(s, i.extend) + " 5 more minutes" + scaleNote, "Give " + fshape.sideName(s, i.extend) + " five more minutes" + scaleNote + " on its clock? Logged as a clock change; Restore the last change (Timer) undoes it.", function () {
               api("POST", sessionPath(s) + "/timer", { action: "extend", minutes: 5, side: i.extend }).then(function () { status.textContent = "Timer extended for " + fshape.sideName(s, i.extend) + "."; core.releaseView(ctx, "needs"); core.pollNow(true); }, function (err) { status.textContent = "Timer: " + err.message; });
             }, { class: "btn-small btn-quiet" });
           }
-          return el("li", { "data-need": i.key }, [el("span", null, i.text), " ", go, extend ? " " : null, extend]);
+          var seen = null;
+          if (i.seen) {
+            seen = el("button", { type: "button", class: "btn btn-small btn-quiet", "data-seen": i.key }, "Mark as seen");
+            seen.addEventListener("click", function () {
+              core.store.set(otherCallsSeenKey(s, i.seen.side, i.seen.turn), String(i.seen.calls));
+              // Review SR-4: the line goes with Needs you when it was its only item, so the confirmation is written
+              // under the next action, where the focus goes, as for an answer sent from here (S6, 6).
+              core.partStatus(ctx, "next").textContent = "Marked as seen: the line comes back if another such call is answered for " + fshape.sideName(s, i.seen.side) + " in Turn " + i.seen.turn + ".";
+              ctx.run.keepNextStatus = "seen";
+              needs(ctx, s, ai);
+              var nb = document.getElementById("nextAction"); if (nb) nb.focus({ preventScroll: true });
+            });
+          }
+          return el("li", { "data-need": i.key }, [el("span", null, i.text), " ", go, extend ? " " : null, extend, seen ? " " : null, seen]);
         })));
         node.appendChild(status);
       });
@@ -913,7 +992,7 @@
 
     // nextPlan, stagePlan, sideLine, needsItems, retentionNeeded and pendingStepOverruns are also read by
     // lab-server/test/console-run.test.js.
-    var api_ = { build: build, nextPlan: nextPlan, stagePlan: stagePlan, sideLine: sideLine, needsItems: needsItems, retentionNeeded: retentionNeeded, pendingStepOverruns: pendingStepOverruns };
+    var api_ = { build: build, nextPlan: nextPlan, stagePlan: stagePlan, sideLine: sideLine, needsItems: needsItems, needsNotes: needsNotes, retentionNeeded: retentionNeeded, pendingStepOverruns: pendingStepOverruns, CONSENT_STAND_IN_LINE: CONSENT_STAND_IN_LINE };
     return api_;
   };
   window.LabRunView.MAP = MAP;
