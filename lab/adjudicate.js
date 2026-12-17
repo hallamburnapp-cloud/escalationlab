@@ -40,7 +40,7 @@
         var status = core.partStatus(ctx, "adjudication");
         var picker = el("select", { id: "adjTurn" }, [el("option", { value: "" }, "The turn in play")].concat(turnsPlayed.map(function (n) { return el("option", { value: String(n), selected: String(ctx.adjTurn || "") === String(n) }, "Turn " + n); })));
         picker.addEventListener("change", function () { ctx.adjTurn = picker.value || null; core.releaseView(ctx, "adjudication"); core.pollNow(true); });
-        node.appendChild(el("div", { class: "grid-2" }, [UI.field("Adjudicate", picker), el("p", { class: "muted small" }, "Both commits side by side, the suggestions, the turn's prepared events, Control's narrative for each side and a preview of each side's report-back; then Publish. With no typing, publishing the suggestion takes a few clicks.")]));
+        node.appendChild(el("div", { class: "grid-2" }, [UI.field("Adjudicate", picker), el("p", { class: "muted small" }, "Each side's narrative, then Preview and Publish. Each side's full record, the preview, the suggestions and the turn's prepared events are folded under a line that sums them up: open one to read it. With no typing, publishing takes a few clicks.")]));
         if (!adj) {
           node.appendChild(el("p", { class: "muted" }, "The panel shows a turn while it or its report-back is open; choose a turn above to look at an earlier one."));
           node.appendChild(status);
@@ -54,14 +54,23 @@
         var stateText = published ? "Published at " + clock(rb.publishedAt) + ". To reopen Turn " + turn + " (Back), withdraw it first, and publish it again once the turn is complete." : (rb && rb.withdrawn ? "Withdrawn at " + clock(rb.withdrawn.at) + " (" + rb.withdrawn.reason + "). Publish it again below: the session cannot move on past Report-back " + turn + " until you do." : (adj.released ? "Released by the stage advance, without a narrative; publishing now stores what each side reads." : "Not yet published."));
         node.appendChild(el("p", { "data-adj-turn": turn }, [el("strong", null, "Turn " + turn + " report-back: "), stateText, " Authority: " + (adj.authority === "team_advises" ? "the team advises (leadership may act differently)." : "the team decides.")]));
 
-        // Both commits side by side, each lever with whether the other side will see it.
+        // Console polish (D1): what Control acts on comes first (each side's narrative, Preview, Publish); each
+        // side's full record folds under one line that sums it up, and the suggestions and the prepared
+        // events fold below. A fold opened stays open through the card's redraws; in All controls every
+        // fold starts open, as the card was.
         var sideKeys = Object.keys(adj.sides || {});
-        var sideCards = sideKeys.map(function (side) { return sideCard(ctx, s, adj, side, published, status); });
-        node.appendChild(el("div", { class: "adj-sides" }, sideCards));
-
+        var folds = ctx.adjFolds || (ctx.adjFolds = {});
+        var allView = !!(ctx.run && ctx.run.view === "all");
+        function fold(key, summary, body, opts) {
+          opts = opts || {};
+          var d = el("details", { class: "adj-fold" + (opts.cls ? " " + opts.cls : ""), "data-fold": key }, [el("summary", null, summary), el("div", { class: "details-body" }, body)]);
+          if (opts.openDefault) d.setAttribute("data-open-default", "");
+          d.open = folds[key] !== undefined ? folds[key] : (allView || !!opts.openDefault);
+          d.addEventListener("toggle", function () { folds[key] = d.open; });
+          return d;
+        }
         // Suggestions: Turn 1's branch (and the opening it gives), later turns the loop's next figures.
         var sugg = suggestions(s, adj);
-        if (sugg) node.appendChild(sugg);
 
         // The event library: one click adds an event to the report-back; Send now delivers it at once.
         var chosen = {};
@@ -95,7 +104,6 @@
             el("div", { class: "actions" }, [send, withholdButton(ctx, s, e, status)])
           ]));
         });
-        node.appendChild(lib);
 
         // WP6 fixes: the next turn's events that are delivered by themselves (at its opening, or at a set
         // time), so Control can withhold one before the turn opens (for example a line that no longer
@@ -111,7 +119,6 @@
               el("div", { class: "actions" }, [withholdButton(ctx, s, e, status)])
             ]));
           });
-          node.appendChild(nextLib);
         }
 
         // Control's narrative for each side, a preview of exactly what each side will read, then Publish.
@@ -125,7 +132,21 @@
           narratives[side] = input;
           return UI.field("Narrative for " + fshape.sideName(s, side) + " (optional, up to 300 words; what happened, in the world of the game)", input, { after: count });
         });
-        node.appendChild(el("div", { class: "adj-narratives grid-2" }, narrativeFields));
+        // Each side: its record summed up in one line (the full record folded under it), an action the other
+        // side's levers do not show, then its narrative.
+        node.appendChild(el("div", { class: "adj-narratives grid-2" }, sideKeys.map(function (side, i) {
+          var v = adj.sides[side] || {};
+          var act = actionRungOf(v);
+          var otherSide = sideKeys.filter(function (k) { return k !== side; })[0];
+          return el("div", { class: "adj-side-act", "data-side": side }, [
+            el("h3", null, (v.name || fshape.sideName(s, side)) + (v.kind === "simulated" ? " (simulated)" : "")),
+            fold("record-" + side, recordSummary(s, adj, side), [sideCard(ctx, s, adj, side, published, status)], { cls: "adj-record" }),
+            // Release review fixes (R-09): an action rung shares a plain rung's levers, so the other side's
+            // report-back shows only those levers: the action itself is adjudicated in the other side's narrative.
+            act ? el("p", { class: "notice is-error adj-action", "data-side": side }, "Rung " + act.rung + " is an action beyond the levers (" + act.label + "). " + (otherSide ? fshape.sideName(s, otherSide) + "'s" : "The other side's") + " report-back shows only its levers: say what happened in the narrative for " + (otherSide ? fshape.sideName(s, otherSide) : "the other side") + ".") : null,
+            narrativeFields[i]
+          ]);
+        })));
         function body() {
           var narrative = {};
           sideKeys.forEach(function (side) { var t = narratives[side].value.trim(); if (t) narrative[side] = t; });
@@ -164,8 +185,14 @@
         }
         sideKeys.forEach(function (side) { narratives[side].addEventListener("input", syncActionNotes); });
         var previewButton = el("button", { type: "button", class: "btn", id: "adjPreviewButton" }, "Preview");
+        var previewFold = null;
         previewButton.addEventListener("click", function () {
-          api("POST", sessionPath(s) + "/adjudication/preview", body()).then(function (res) { showPreview((res && res.sides) || {}); status.textContent = "Preview updated: each side's report-back exactly as it would be published now."; }, function (err) { status.textContent = "Could not preview: " + err.message; });
+          api("POST", sessionPath(s) + "/adjudication/preview", body()).then(function (res) {
+            showPreview((res && res.sides) || {});
+            status.textContent = "Preview updated: each side's report-back exactly as it would be published now.";
+            if (previewFold && !previewFold.open) { previewFold.open = true; folds.preview = true; }
+            if (previewFold) previewFold.scrollIntoView({ block: "nearest" });
+          }, function (err) { status.textContent = "Could not preview: " + err.message; });
         });
         if (!published) {
           var stageNote = s.stage === "turn" + turn ? " This also closes Turn " + turn + ": the stage moves to Report-back " + turn + "." : "";
@@ -193,9 +220,13 @@
             }
           });
         }
-        node.appendChild(el("h3", null, "Preview"));
-        node.appendChild(previewNode);
         showPreview(adj.preview || {});
+        previewFold = fold("preview", "Preview: what each side will read", [previewNode]);
+        node.appendChild(previewFold);
+        if (sugg) node.appendChild(fold("suggest", sugg.getAttribute("data-title") || "Suggestions", [sugg]));
+        var ticked = events.filter(function (e) { return chosen[e.id]; }).length;
+        node.appendChild(fold("events", "Prepared events for Turn " + turn + " (" + events.length + (ticked ? "; " + ticked + " ticked" : "") + ")", [lib]));
+        if (nextScheduled.length) node.appendChild(fold("next-events", "Delivered by themselves in Turn " + nextScheduled[0].turn + " (" + nextScheduled.length + ")", [nextLib]));
 
         // Once published: each side's published version, a correction per side, the withdrawal.
         if (published) node.appendChild(publishedBlock(ctx, s, adj, sideKeys, status));
@@ -214,6 +245,43 @@
       return r && r.action ? r : null;
     }
 
+    // Console polish (D1): a side's record in one line, for the summary of its fold: its rung (or posture),
+    // its statement and tone, its hotline messages and what of its move the other side does not observe.
+    function recordSummary(s, adj, side) {
+      var v = adj.sides[side] || {};
+      var rec = v.record || null;
+      // Console polish review (R5): "yet" only while the turn is in play; once it has closed, no decision can come.
+      var inPlay = s.status !== "closed" && s.stage === "turn" + adj.turn;
+      // Verification fixes (B3): in lab mode the simulated side's move, generated and not yet approved, is still to come.
+      var adv = v.kind === "simulated" && s.adversaryReview ? s.adversaryReview[String(adj.turn)] : null;
+      if (!rec && adv && adv.generated && adv.status !== "approved" && adv.status !== "failed") return "Record: the simulated adversary's move awaits your approval. (Open for the full record.)";
+      // Verification fixes (F5): at the turn's report-back, a move not yet generated (or whose generation
+      // failed) can still be generated and approved, as the next action says: the turn has not closed for good.
+      if (!rec && v.kind === "simulated" && s.status !== "closed" && s.stage === "statements" + adj.turn && !(adv && adv.status === "approved")) return "Record: the simulated adversary's move is not approved yet: generate it if it has not been, then approve it. (Open for the full record.)";
+      if (!rec) return (inPlay ? "Record: no commit yet." : "Record: no decision (the turn closed without one).") + ((v.hotline || []).length ? " " + v.hotline.length + " hotline message" + (v.hotline.length === 1 ? "" : "s") + "." : "") + " (Open for the full record.)";
+      var bits = [];
+      var ladder = v.ladder || [];
+      var rung = rec.rung !== undefined && rec.rung !== null ? ladder.filter(function (r) { return r.rung === rec.rung; })[0] : null;
+      if (rung) bits.push("rung " + rung.rung + ", " + rung.label);
+      else if (ladder.length) bits.push(rec.rung_custom ? "custom posture" : "no rung");
+      else {
+        var moved = (v.levers || []).filter(function (l) { return l.value && l.value !== "hold"; }).map(function (l) { return leverLabel(l.lever) + " " + l.value; });
+        bits.push(moved.length ? moved.join(", ") : "every lever held");
+      }
+      if (v.commit_source && v.commit_source !== "team") bits.push("committed at the timeout");
+      var toneOptions = (((s.levers || {}).decision || {}).statement_tone || {}).options || [];
+      var tone = v.statementTone ? ((toneOptions.filter(function (o) { return o.value === v.statementTone; })[0] || {}).label || v.statementTone) : null;
+      if (v.statement) { var st = String(v.statement); bits.push("statement \u201c" + (st.length > 70 ? st.slice(0, 67) + "\u2026" : st) + "\u201d" + (tone ? " (" + tone + ")" : "")); }
+      else bits.push(v.statementDeclined ? "no public statement (chosen)" : "no public statement yet");
+      var hot = v.hotline || [];
+      bits.push(hot.length ? plural(hot.length, "hotline message") : "no hotline message");
+      var hidden = (v.levers || []).filter(function (l) { return !l.observable && l.value && l.value !== "hold"; }).map(function (l) { return leverLabel(l.lever) + (l.covert ? " (covert)" : ""); });
+      bits.push(hidden.length ? "not observable: " + hidden.join(", ") : "everything moved is observable");
+      if (v.leadership) bits.push("leadership acted differently");
+      return "Record: " + bits.join(" · ") + ". (Open for the full record.)";
+    }
+    function plural(n, one) { return n + " " + one + (n === 1 ? "" : "s"); }
+
     function sideCard(ctx, s, adj, side, published, status) {
       var v = adj.sides[side] || {};
       var rec = v.record || null;
@@ -223,13 +291,7 @@
         var ladder = v.ladder || [];
         var rung = rec.rung !== undefined && rec.rung !== null ? ladder.filter(function (r) { return r.rung === rec.rung; })[0] : null;
         if (ladder.length) card.appendChild(el("p", { class: "small adj-rung" }, rung ? "Posture: rung " + rung.rung + ", " + rung.label + (rec.rung_custom ? ", with other levers set beside the ladder" : "") : (rec.rung_custom ? "Posture: custom (the levers match no rung)" : "Posture: —")));
-        // Release review fixes (R-09): an action rung shares a plain rung's levers, so the other side's
-        // report-back shows only those levers: the action itself is adjudicated in the other side's narrative.
-        var act = actionRungOf(v);
-        if (act) {
-          var otherSide = Object.keys(adj.sides).filter(function (k) { return k !== side; })[0];
-          card.appendChild(el("p", { class: "notice is-error adj-action", "data-side": side }, "Rung " + act.rung + " is an action beyond the levers (" + act.label + "). " + (otherSide ? fshape.sideName(s, otherSide) + "'s" : "The other side's") + " report-back shows only its levers: say what happened in the narrative for " + (otherSide ? fshape.sideName(s, otherSide) : "the other side") + "."));
-        }
+        // (R-09: an action rung's line is shown above the side's narrative, outside this fold.)
         card.appendChild(el("ul", { class: "adj-levers" }, (v.levers || []).map(function (l) {
           return el("li", { "data-lever": l.lever }, [el("span", null, [el("strong", null, leverLabel(l.lever) + ": "), String(l.value || "—")]), l.observable ? el("span", { class: "faint" }, (l.detected ? "Detected (marked by Control). " : "") + "Seen by the other side: " + l.line) : el("span", null, [el("span", { class: "badge" }, l.covert ? "Covert" : "Not observable"), " the other side does not see it"])]);
         })));
@@ -380,6 +442,7 @@
       var wrap = el("div", { class: "adj-suggestions" });
       var sugg = adj.branch && adj.branch.suggestion;
       if (sugg) {
+        wrap.setAttribute("data-title", "Suggested branch for Turn 2");
         wrap.appendChild(el("h3", null, "Suggested branch for Turn 2"));
         Object.keys(sugg).forEach(function (side) {
           var g = sugg[side] || {};
@@ -395,6 +458,7 @@
         return wrap;
       }
       if (adj.loop) {
+        wrap.setAttribute("data-title", "The loop for Turn " + (Number(adj.turn) + 1) + " (once this report-back is out)");
         wrap.appendChild(el("h3", null, "The loop for Turn " + (Number(adj.turn) + 1) + " (once this report-back is out)"));
         Object.keys(adj.loop).forEach(function (side) {
           var l = adj.loop[side];
@@ -514,6 +578,37 @@
       });
     }
 
+    // Console polish (D8): the prepared answers in order of fit. The server's order (match words) comes
+    // first; among equals, the answer whose label shares most words with the question.
+    function rankPrepared(item) {
+      var stem = function (w) { return w.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 5); };
+      var STOP = { about: 1, there: 1, their: 1, other: 1, which: 1, would: 1, could: 1, what: 1, when: 1, where: 1, does: 1, have: 1, this: 1, that: 1, with: 1, from: 1, they: 1, them: 1, side: 1, sides: 1, draft: 1 };
+      var asked = {};
+      String(item.text || "").split(/\s+/).forEach(function (w) { var k = stem(w); if (k.length >= 4 && !STOP[w.toLowerCase().replace(/[^a-z]/g, "")]) asked[k] = true; });
+      var overlap = function (p) {
+        var seen = {};
+        return String(p.label || "").split(/\s+/).filter(function (w) { var k = stem(w); if (seen[k] || !asked[k]) return false; seen[k] = true; return true; }).length;
+      };
+      return (item.prepared || []).map(function (p, i) { return { p: p, i: i, score: Number(p.score) || 0, overlap: overlap(p) }; })
+        .sort(function (a, b) { return (b.score - a.score) || (b.overlap - a.overlap) || (a.i - b.i); })
+        .map(function (x) { return x.p; });
+    }
+
+    // Console polish (D8): the suggested answer in plain sentences, from the parts the server sends: the
+    // other side's observable lines (scenario text, as written), else that no change has been seen, and
+    // its last public statement. A server that sends no parts gives its own text.
+    function suggestedText(s, item) {
+      var sg = item.suggestion || {};
+      if (!Array.isArray(sg.observables)) return sg.text;
+      var name = fshape.sideName(s, sg.other);
+      var out = sg.observables.slice();
+      // A hold, or a move the asking side cannot observe (a covert one not marked detected): the server's
+      // "No change in X's posture is observable." read as a report on the asking side's own screen.
+      if (!out.length && sg.observedTurn) out.push("In Turn " + sg.observedTurn + ", no change was seen in " + name + "'s forces or posture.");
+      if (sg.statement && sg.statement.text) out.push("In Turn " + sg.statement.turn + ", " + name + " said in public: \u201c" + sg.statement.text + "\u201d");
+      return out.join(" ") || sg.text;
+    }
+
     function queueCard(ctx, s, item) {
       var status = el("p", { class: "muted", role: "status" });
       var answer = el("textarea", { id: "answer-" + item.id, rows: "3" });
@@ -537,21 +632,28 @@
       if (item.suggestion && !item.suggestion.text) {
         parts.push(el("div", { class: "card is-quiet" }, [el("p", { class: "small", "data-suggestion-turn": "" }, "No move of " + fshape.sideName(s, item.suggestion.other) + " has been released yet: answer from the prepared answers or the materials."), scopeLine]));
       } else if (item.suggestion) {
+        var suggested = suggestedText(s, item);
         var use = el("button", { type: "button", class: "btn btn-small" }, "Use the suggested answer");
-        use.addEventListener("click", function () { fill(item.suggestion.text, null); });
+        use.addEventListener("click", function () { fill(suggested, null); });
         // WP4 review fixes: the turn the posture is from, and whether its report-back is out to the asking
         // side (else it is the turn in play, which the asking side has already committed for).
         var sg = item.suggestion;
         var from = sg.observedTurn ? " (its Turn " + sg.observedTurn + " posture, " + (sg.released ? "as released to " + fshape.sideName(s, item.side) : "this turn's commit: " + fshape.sideName(s, item.side) + " has committed and sent or declined its statement for the turn, the report-back is not out") + ")" : " (nothing of it has been released to " + fshape.sideName(s, item.side) + " yet)";
-        parts.push(el("div", { class: "card is-quiet" }, [el("p", { class: "small", "data-suggestion-turn": sg.observedTurn || "" }, "Suggested answer, from the other side's observable state" + from + ":"), el("p", null, sg.text), scopeLine, el("div", { class: "actions" }, [use])]));
+        parts.push(el("div", { class: "card is-quiet" }, [el("p", { class: "small", "data-suggestion-turn": sg.observedTurn || "" }, "Suggested answer, from the other side's observable state" + from + ". A covert move the other side has not detected is left out:"), el("p", { class: "suggested-answer" }, suggested), scopeLine, el("div", { class: "actions" }, [use])]));
       }
       if ((item.prepared || []).length) {
-        parts.push(el("p", { class: "small" }, "Prepared answers (best match first):"));
-        parts.push(el("div", { class: "prepared-answers" }, item.prepared.map(function (p) {
-          var b = el("button", { type: "button", class: "btn btn-small", title: p.answer }, p.label || p.id);
+        // Console polish (D8): the three best matches first, the rest folded; the scenario's "DRAFT:" label
+        // prefix is said once for all of them instead of on every button.
+        var ranked = rankPrepared(item);
+        var drafts = ranked.some(function (p) { return /^DRAFT:\s*/i.test(p.label || ""); });
+        var preparedButton = function (p) {
+          var b = el("button", { type: "button", class: "btn btn-small prepared-answer", title: p.answer, "data-prepared": p.id }, String(p.label || p.id).replace(/^DRAFT:\s*/i, ""));
           b.addEventListener("click", function () { fill(p.answer, p.id); });
           return b;
-        })));
+        };
+        parts.push(el("p", { class: "small prepared-head" }, "Prepared answers, best match to the question first" + (drafts ? " (every prepared answer is a draft for the study team's review; read it before you send it)" : "") + ":"));
+        parts.push(el("div", { class: "prepared-answers" }, ranked.slice(0, 3).map(preparedButton)));
+        if (ranked.length > 3) parts.push(el("details", { class: "prepared-more" }, [el("summary", null, "More prepared answers (" + (ranked.length - 3) + ")"), el("div", { class: "prepared-answers details-body" }, ranked.slice(3).map(preparedButton))]));
       }
       function send(to) {
         var text = answer.value.trim();
@@ -602,7 +704,9 @@
         queue(ctx, s);
         claims(ctx, s, adj);
       },
-      alignmentLine: alignmentLine
+      alignmentLine: alignmentLine,
+      // Read by lab-server/test/console-run.test.js.
+      recordSummary: recordSummary
     };
   };
 })();

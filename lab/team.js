@@ -617,6 +617,8 @@
     // otherName }. Read only: nothing here sends anything.
     function followView(data) {
       var wrap = el("div", { class: "follow-received" });
+      // Team screens (B1): the observer reads the side's time notice at the top of the side's card, under
+      // its step (review fixes R10: lab/app.js), not here at the foot of the page.
       // Release review fixes (R-16): Control's notices to the side, as its team reads them (the observer).
       (data.broadcasts || []).forEach(function (n) {
         wrap.appendChild(el("div", { class: "broadcast", "data-notice": n.id }, [el("span", { class: "badge is-amber" }, "Notice from the facilitators"), el("p", { class: "broadcast-text" }, n.text), el("span", { class: "faint" }, clock(n.at))]));

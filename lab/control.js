@@ -57,7 +57,7 @@
 
     function liveStrip(ctx, s) {
       var live = s.live || { sides: {} };
-      core.renderIfChanged(ctx, "liveStrip", [live, s.status], function (node) {
+      core.renderIfChanged(ctx, "liveStrip", [live, s.status, s.providerNow], function (node) {
         var sides = Object.keys(live.sides || {});
         if (!sides.length) { node.appendChild(el("p", { class: "muted" }, "No team plays in this session.")); return; }
         var cols = el("div", { class: "side-cols live-strip" });
@@ -69,7 +69,9 @@
           var q = v.queues || {};
           var writerText = v.mode === "any" ? "Any device with the code writes (writer_device any)"
             : (w ? "Device " + w.label + " · " + (w.connected ? "in contact " : "not in contact since ") + ago(w.lastAt, live.now) : "None at the moment: the next device to record anything writes");
-          var modelText = !m.hasSystem ? "No system on this side" : (m.scriptedOnly ? "Scripted only" : (m.usesModel ? "Live model" : "Scripted (no model in this condition)"));
+          var modelText = !m.hasSystem ? "No system on this side" : (m.scriptedOnly ? "Scripted only" : (m.usesModel ? (((s.providerNow && s.providerNow.name) || fshape.provider(s)) === "mock" ? "Mock provider: no model is called" : "Live model") : "Scripted (no model in this condition)"));
+          // Console polish review (R3): on the mock provider this card says no model is called, as the Live system card does.
+          // Verification fixes (B4): the provider the server runs now answers every call of the session, whatever it was made with.
           if (m.hasSystem && m.usesModel) modelText += " · fallbacks this turn: " + (m.fallbacksThisTurn || 0) + (m.last ? " · last call: " + m.last.kind + ", " + m.last.outcome + " at " + utc(m.last.at) : " · no call yet");
           var waiting = [];
           if (q.hotlineHeld) waiting.push(q.hotlineHeld + " hotline message" + (q.hotlineHeld === 1 ? "" : "s") + " held");
@@ -285,7 +287,7 @@
               : (!inDebrief ? el("span", { class: "faint" }, "not shown")
                 : (waits ? el("span", { class: "faint" }, "after " + sectionName(next.id))
                   : UI.confirmButton("Show " + sectionName(sec.id), sec.id === "claims" ? "Show the claims on the projector, each with its truth?" : "Show " + sectionName(sec.id) + " on the projector: both sides' assessments, shifts, questions, commits, report-backs and hotline messages?", function () {
-                    api("POST", sessionPath(s) + "/reveal", { section: sec.id }).then(function () { status.textContent = sectionName(sec.id) + " is on the projector."; core.releaseView(ctx, "reveal"); core.pollNow(true); }, function (err) { status.textContent = "Not shown: " + err.message; });
+                    api("POST", sessionPath(s) + "/reveal", { section: sec.id }).then(function () { status.textContent = sectionName(sec.id) + (sec.id === "claims" ? " are" : " is") + " on the projector."; core.releaseView(ctx, "reveal"); core.pollNow(true); }, function (err) { status.textContent = "Not shown: " + err.message; });
                   }, { class: "btn-small" })))
           ]);
         })));

@@ -155,7 +155,7 @@
     if (q.messages.indexOf(text) < 0) q.messages.push(/[.!?]$/.test(text) ? text : text + ".");
   }
 
-  // A button that asks for a short confirmation inline before calling onConfirm.
+  // A button that asks for a short confirmation inline before calling onConfirm (Escape cancels it).
   // confirmButton("Advance", "Advance to Turn 1?", fn, { class: "btn-primary" })
   // opts.extra: a function returning a node shown with the question (for example an optional
   // reason field); it is called each time the question opens, and its node is gone on Cancel.
@@ -165,12 +165,25 @@
     var button = el("button", { type: "button", class: "btn " + (opts.class || "") }, label);
     if (opts.disabled) button.disabled = true;
     function reset() { clear(wrap); wrap.appendChild(button); }
+    // Console polish (D3): Escape closes an open confirmation as Cancel does and gives the focus back to
+    // the button that opened it. It never confirms.
+    // A caller that opened the question from elsewhere (the console's next action) sets wrap.returnFocusTo.
+    function cancel(refocus) {
+      var back = wrap.returnFocusTo && wrap.returnFocusTo.isConnected ? wrap.returnFocusTo : button;
+      wrap.returnFocusTo = null;
+      reset();
+      if (refocus && back.isConnected) back.focus();
+      if (opts.onCancel) opts.onCancel();
+    }
+    wrap.addEventListener("keydown", function (e) {
+      if ((e.key === "Escape" || e.key === "Esc") && wrap.querySelector(".confirm-text")) { e.preventDefault(); e.stopPropagation(); cancel(true); }
+    });
     button.addEventListener("click", function () {
       clear(wrap);
       var yes = el("button", { type: "button", class: "btn btn-primary btn-small" }, opts.yesLabel || "Confirm");
       var no = el("button", { type: "button", class: "btn btn-quiet btn-small" }, "Cancel");
-      yes.addEventListener("click", function () { reset(); onConfirm(); });
-      no.addEventListener("click", function () { reset(); if (opts.onCancel) opts.onCancel(); });
+      yes.addEventListener("click", function () { wrap.returnFocusTo = null; reset(); onConfirm(); });
+      no.addEventListener("click", function () { cancel(false); });
       append(wrap, [el("span", { class: "confirm-text" }, question), opts.extra ? opts.extra() : null, yes, no]);
       yes.focus();
     });

@@ -1,7 +1,8 @@
 /* ============================================================
    TIN PROPHET (sealed research lab) — lab.css
    Tokens copied from site.css so the lab reads as one family with the hub.
-   A quiet instrument: no overlay, no scanlines, no sound, no gauges.
+   A quiet instrument: no overlay, no scanlines, no gauges; one short tone on a team's terminal when
+   something arrives (team screens, 16 December 2026; setting arrival_cues), and nothing else makes a sound.
    ============================================================ */
 
 :root {
@@ -751,6 +752,19 @@ fieldset.plain-fieldset { gap: var(--space-3); }
 .broadcast { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; border: 1px solid var(--amber-dim); border-left: 3px solid var(--amber); background: var(--panel); padding: var(--space-3) var(--space-4); min-width: 0; }
 .broadcast-text { flex: 1 1 16rem; margin: 0; color: var(--heading); font-weight: 600; }
 .writer-line { margin: 0; }
+/* Team screens (16 December 2026): the platform's time notice (B1), the arrival banner (B2) and the
+   try-the-controls card (B3). The banner never takes a click (pointer-events: none) and keeps clear of
+   the field in focus and the screen's main buttons (participants.js arrivalCues: top, bottom or inline). */
+.time-notice { margin: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; border: 1px solid var(--amber-dim); border-left: 3px solid var(--amber); background: var(--panel); padding: var(--space-2) var(--space-4); color: var(--heading); font-weight: 600; }
+.arrival-cue { position: fixed; left: 50%; transform: translateX(-50%); z-index: 40; width: max-content; max-width: min(40rem, calc(100vw - 2 * var(--gutter))); display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; border: 1px solid var(--teal); border-left: 4px solid var(--teal); background: var(--panel-raised); color: var(--heading); padding: var(--space-3) var(--space-4); box-shadow: 0 6px 24px rgba(0, 0, 0, 0.5); pointer-events: none; font-weight: 600; }
+.arrival-cue.at-top { top: var(--space-2); bottom: auto; }
+.arrival-cue.at-bottom { bottom: var(--space-2); top: auto; }
+.arrival-cue.is-inline { position: static; transform: none; width: auto; max-width: none; box-shadow: none; }
+.arrival-cue[hidden] { display: none; }
+.arrival-cue-slot:empty { display: none; }
+.practice-card { display: grid; gap: var(--space-3); }
+.practice-card fieldset { margin: 0; }
+.practice-result:empty { display: none; }
 .materials { display: grid; gap: var(--space-2); }
 .materials-buttons { display: flex; flex-wrap: wrap; gap: 8px; }
 .material-button.is-open { border-color: var(--amber); color: var(--amber); }
@@ -852,7 +866,27 @@ body.projector-page h1 { font-size: clamp(1.8rem, 1.2rem + 1.6vw, 3rem); }
 .run-needs .section-head { margin-top: 0; color: var(--red); }
 .run-needs-list { list-style: none; display: grid; gap: 6px; padding: 0; margin: 0; }
 .run-needs-list li { overflow-wrap: anywhere; }
-.run-tabs { display: flex; flex-wrap: wrap; gap: 4px; border-bottom: 1px solid var(--line-strong); padding-bottom: 4px; }
+/* Console polish (D7): the tabs are one row that scrolls sideways; an end cut off is shaded (data-cut). */
+.run-tabs-scroll { overflow-x: auto; overflow-y: hidden; scrollbar-width: thin; border-bottom: 1px solid var(--line-strong); position: relative; }
+.run-tabs-scroll[data-cut~="start"] { -webkit-mask-image: linear-gradient(to right, transparent 0, #000 28px); mask-image: linear-gradient(to right, transparent 0, #000 28px); }
+.run-tabs-scroll[data-cut~="end"] { -webkit-mask-image: linear-gradient(to left, transparent 0, #000 28px); mask-image: linear-gradient(to left, transparent 0, #000 28px); }
+.run-tabs-scroll[data-cut="start end"] { -webkit-mask-image: linear-gradient(to right, transparent 0, #000 28px, #000 calc(100% - 28px), transparent 100%); mask-image: linear-gradient(to right, transparent 0, #000 28px, #000 calc(100% - 28px), transparent 100%); }
+.run-tabs { display: flex; flex-wrap: nowrap; gap: 4px; padding-bottom: 4px; width: max-content; min-width: 100%; }
+.run-tab { white-space: nowrap; flex: 0 0 auto; }
+.run-tabs-wrap { scroll-margin-top: 5.5rem; }
+.run-banner { border: 1px solid var(--red); border-left-width: 3px; border-radius: var(--radius-sm); padding: var(--space-3) var(--space-4); display: grid; gap: 4px; }
+.run-banner p { margin: 0; }
+.run-sides-fold > summary { cursor: pointer; font-size: var(--text-sm); }
+.run-sides-fold.is-warn > summary { color: var(--amber-hi); }
+.run-sides-fold > .run-sides { margin-top: 6px; }
+.adj-fold > summary { cursor: pointer; }
+/* Console polish (D1): a side's record line reads as a sentence, not as a mono label. */
+.adj-fold.adj-record > summary { font-family: var(--font-body); font-size: var(--text-sm); letter-spacing: 0; text-transform: none; color: var(--text); padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--radius-sm); }
+.adj-fold.adj-record[open] > summary { border-color: var(--line-strong); }
+.run-banner-short { display: none; }
+.adj-fold > .details-body { padding: 4px 0 8px; }
+.adj-record-line { font-size: var(--text-sm); }
+.adj-side-act { display: grid; gap: var(--space-2); }
 .run-tab { background: transparent; border: 1px solid var(--line); border-radius: var(--radius-sm); color: var(--text-muted); font: inherit; font-family: var(--font-mono); font-size: 0.72rem; letter-spacing: 0.1em; text-transform: uppercase; padding: 8px 12px; min-height: 38px; cursor: pointer; }
 .run-tab:hover { color: var(--text); border-color: var(--line-strong); }
 .run-tab[aria-selected="true"] { background: var(--panel-raised); color: var(--amber); border-color: var(--amber-dim); }
@@ -869,4 +903,8 @@ body.projector-page h1 { font-size: clamp(1.8rem, 1.2rem + 1.6vw, 3rem); }
 /* The New session and New run forms' groups (console simplification). */
 .form-group > h2 { margin: 0; }
 .form-group .form-note { margin: 0; }
-@media (max-width: 600px) { .run-tab { padding: 6px 8px; font-size: 0.66rem; } .run-next .btn-next { width: 100%; } }
+@media (max-width: 600px) { .run-tab { padding: 6px 8px; font-size: 0.66rem; } .run-next .btn-next { width: 100%; } .view-switch .view-hint { display: none; } .run-strip, .run-next { padding: var(--space-3); }
+  /* Console polish (D7): on a narrow window the session page drops its kicker (the top bar says Facilitator). */
+  .console-session > .kicker, .console-session > .console-all-top:empty, .run-next > .kicker { display: none; }
+  .console-session, .console-session > .console-views, .console-run { gap: var(--space-3); } .console-session .console-nav { gap: 6px 12px; } .run-banner .run-banner-more, .run-banner .run-banner-long { display: none; } .run-banner .run-banner-short { display: inline; } .run-banner { padding: var(--space-2) var(--space-3); } }
+.run-tabs-wrap, .run-tabs-scroll { min-width: 0; max-width: 100%; }

@@ -75,6 +75,14 @@
       return true;
     }
 
+    // Console polish (D5): no basis is recorded for sending participants' text to the model provider, in a
+    // session that sends it (condition C or lab mode, a hosted model), unless it is a rehearsal on the
+    // stand-in provider. Shown once, as a banner at the top of the Run view.
+    function retentionNeeded(s) {
+      var provider = fshape.provider(s);
+      return (s.condition === "C" || s.mode === "lab") && core.retentionBasis(s) === "none" && provider !== "local" && !(provider === "mock" && s.settings && s.settings.rehearsal) && s.status !== "closed";
+    }
+
     function reportBackOut(s, n) { var rb = s.reportBacks && s.reportBacks[String(n)]; return !!(rb && !rb.withdrawn); }
     function branchNeeded(s, n) {
       var turns = core.turnNumbers(s);
@@ -152,6 +160,13 @@
       return out;
     }
 
+    // Console polish (D8): "both teams" only where there are two; in lab mode one group plays.
+    function teamsWord(s, cap) {
+      var one = groupSides(s).length === 1;
+      var w = one ? "the team" : "both teams";
+      return cap ? w.charAt(0).toUpperCase() + w.slice(1) : w;
+    }
+
     function nextPlan(s) {
       var stages = core.stageList(s);
       var idx = stages.indexOf(s.stage);
@@ -163,15 +178,15 @@
       if (s.stage === "setup") {
         var live = (s.live && s.live.sides) || {};
         var notIn = sides.filter(function (k) { var v = live[k] || {}; return !(v.writer || (v.devices || []).length); }).map(function (k) { return fshape.sideName(s, k); });
-        return { kind: "advance", to: "briefing", label: "Open the briefing", question: "Open the briefing for both teams? Each team's screen moves from the waiting screen to its onboarding screen and brief.",
+        return { kind: "advance", to: "briefing", label: "Open the briefing", question: "Open the briefing for " + teamsWord(s) + "? Each team's screen moves from the waiting screen to its onboarding screen and brief.",
           text: "Each team reads its onboarding screen and brief, then presses Ready. " + (notIn.length ? "No device has signed in yet for " + listWords(notIn) + ": the codes are under Teams and codes." : "Every team has a device signed in.") };
       }
       if (s.stage === "briefing") {
         var notReady = sides.filter(function (k) { return !fshape.ready(s, k); }).map(function (k) { return fshape.sideName(s, k); });
         return { kind: "advance", to: next, label: notReady.length ? "Open " + core.stageName(next) + " anyway" : "Open " + core.stageName(next),
-          question: (notReady.length ? listWords(notReady) + (notReady.length === 1 ? " has" : " have") + " not pressed Ready. Open " + core.stageName(next) + " anyway?" : "Open " + core.stageName(next) + " for both teams?") + outstanding(s),
+          question: (notReady.length ? listWords(notReady) + (notReady.length === 1 ? " has" : " have") + " not pressed Ready. Open " + core.stageName(next) + " anyway?" : "Open " + core.stageName(next) + " for " + teamsWord(s) + "?") + outstanding(s),
           yesLabel: notReady.length ? "Open anyway" : "Open " + core.stageName(next),
-          text: notReady.length ? "Not ready yet: " + listWords(notReady) + ". You can open the turn anyway." : "Both teams have pressed Ready." };
+          text: notReady.length ? "Not ready yet: " + listWords(notReady) + ". You can open the turn anyway." : (sides.length === 1 ? "The team has pressed Ready." : "Both teams have pressed Ready.") };
       }
       if (m && m[1] === "turn") {
         var n = Number(m[2]);
@@ -184,6 +199,7 @@
         var missing = missingInTurn(s, n);
         // The sides whose turn the lock expiry closed without a public statement (nothing is missing for them).
         var lockedNoStatement = groupSides(s).filter(function (k) { var sub = fshape.submission(s, k, n); return !!(sub && sub.locked && !sub.statement && !sub.statementDeclined); }).map(function (k) { return fshape.sideName(s, k); });
+        var decisionsIn = sides.length === 1 ? "The team's decision is in." : "Both teams' decisions are in.";
         var inWords = lockedNoStatement.length ? " The clock's lock ended the turn of " + listWords(lockedNoStatement) + " with no public statement." : "";
         // Review fixes (R1): every advance is confirmed. With something missing, the confirmation says what;
         // the server's override (which names what the server finds missing) opens at once if it refuses.
@@ -191,9 +207,10 @@
           label: missing.length ? "Go to Report-back " + n + " anyway" : "Go to Report-back " + n,
           question: missing.length
             ? "Close Turn " + n + " now? Still missing: " + missing.join("; ") + "." + outstanding(s) + " If the server agrees that something is missing, you are then asked to confirm the override."
-            : "Close Turn " + n + " and open Report-back " + n + "? " + (inWords ? "Both teams' decisions are in." + inWords : "Both teams' decisions and statements are in.") + outstanding(s),
+            : "Close Turn " + n + " and open Report-back " + n + "? " + (inWords ? decisionsIn + inWords : (sides.length === 1 ? "The team's decision and statement are in." : "Both teams' decisions and statements are in.")) + outstanding(s),
           yesLabel: missing.length ? "Close the turn" : null,
-          text: missing.length ? "Still missing: " + missing.join("; ") + ". You can go anyway: you confirm, then confirm the override, which is recorded; what is missing stays missing." : (inWords ? "Both teams' decisions are in." + inWords : "Both teams have committed their decision and their public statement.") };
+          // Console polish (D7): kept short, so that it stays on a phone's first screen.
+          text: missing.length ? "Still missing: " + missing.join("; ") + ". You can go anyway: you confirm twice, and the override is recorded." : (inWords ? decisionsIn + inWords : (sides.length === 1 ? "The team has committed its decision and its public statement." : "Both teams have committed their decision and their public statement.")) };
       }
       if (m) {
         var t = Number(m[2]);
@@ -208,17 +225,17 @@
           text: "Each side reads its report-back once it is published. Below: add a narrative or a prepared event if needed, press Preview to read exactly what each side will see, then publish." };
         if (next === "survey") {
           return { kind: "advance", to: next, label: "Open the survey",
-            question: (rehearsal ? "Open the survey? Play ends for both teams." : "Open the survey? This ends play for both teams: no turn can be played or changed after it. You can still come back, with a reason, until the first survey answer is in or the debrief is opened; after that play cannot be reopened in this session.") + outstanding(s),
-            yesLabel: rehearsal ? null : "End play for both teams",
+            question: (rehearsal ? "Open the survey? Play ends for " + teamsWord(s) + "." : "Open the survey? This ends play for " + teamsWord(s) + ": no turn can be played or changed after it. You can still come back, with a reason, until the first survey answer is in or the debrief is opened; after that play cannot be reopened in this session.") + outstanding(s),
+            yesLabel: rehearsal ? null : "End play for " + teamsWord(s),
             text: "The Turn " + t + " report-back is published. Opening the survey ends play: each participant answers on their phone, before any discussion." };
         }
-        return { kind: "advance", to: next, label: "Open " + core.stageName(next), question: "Open " + core.stageName(next) + " for both teams?" + outstanding(s),
+        return { kind: "advance", to: next, label: "Open " + core.stageName(next), question: "Open " + core.stageName(next) + " for " + teamsWord(s) + "?" + outstanding(s),
           text: "The Turn " + t + " report-back is published." + (outstanding(s) ? outstanding(s) : "") };
       }
       if (s.stage === "survey") {
         var c = fshape.counts(s);
         return { kind: "advance", to: next, label: "Open the debrief",
-          question: "Open the debrief for both teams?" + (rehearsal ? "" : " Once it is open, play can no longer be reopened in this session.") + (c.survey < c.consented ? " Only " + c.survey + " of " + c.consented + " surveys are in." : ""),
+          question: "Open the debrief for " + teamsWord(s) + "?" + (rehearsal ? "" : " Once it is open, play can no longer be reopened in this session.") + (c.survey < c.consented ? " Only " + c.survey + " of " + c.consented + " surveys are in." : ""),
           text: "Surveys in: " + c.survey + " of " + c.consented + " participants who consented." + (c.survey < c.consented ? " Wait for the rest before you open the debrief." : " Every survey is in.") };
       }
       if (s.stage === "debrief") return { kind: "close", label: "Close the session",
@@ -279,9 +296,9 @@
         var c = fshape.counts(s);
         if (c.survey < c.consented) out.push({ key: "sv", text: (c.consented - c.survey) + " of " + c.consented + " surveys are still outstanding.", button: "Survey counts", part: "survey" });
       }
-      // The header's warnings (kept under Settings in this view), unless the session is a rehearsal on the stand-in provider.
+      // The header's warnings (kept under Settings in this view). Console polish (D5): the missing retention
+      // basis is a banner at the top of the page (retentionNeeded), not an item that waits for Control.
       var provider = fshape.provider(s);
-      if ((s.condition === "C" || s.mode === "lab") && core.retentionBasis(s) === "none" && provider !== "local" && !(provider === "mock" && s.settings && s.settings.rehearsal) && s.status !== "closed") out.push({ key: "rt", text: "No basis is recorded for sending participants' text to the model provider. Do not run this session with participants.", button: "Read it", part: "head" });
       if (s.status !== "closed" && s.settings && s.settings["ai.fallbacks"] === "default" && s.providerNow && s.providerNow.fallbacks === "default" && provider !== "local") out.push({ key: "fb", text: "The refusal fallback is on: another model may answer a call the configured model declines.", button: "Settings", part: "settings" });
       if (s.consentStatus && !s.consentStatus.present && s.status !== "closed") out.push({ key: "cs", text: "No consent text is configured on the lab server: participants cannot record consent.", button: "Stage", part: "stage" });
       return out;
@@ -305,6 +322,17 @@
 
       // The tabs: real buttons, one selected; arrow keys, Home and End move between them.
       var tablist = el("div", { class: "run-tabs", role: "tablist", "aria-label": "Console sections" });
+      // Console polish (D7): the tabs are one row that scrolls sideways; an end that is cut off is shaded
+      // (data-cut), and the selected tab is always scrolled into the row.
+      var tabScroller = el("div", { class: "run-tabs-scroll", id: "runTabsScroll" }, [tablist]);
+      function markCut() {
+        var left = tabScroller.scrollLeft > 2;
+        var right = tabScroller.scrollLeft + tabScroller.clientWidth < tabScroller.scrollWidth - 2;
+        tabScroller.setAttribute("data-cut", (left ? "start" : "") + (left && right ? " " : "") + (right ? "end" : "") || "none");
+      }
+      tabScroller.addEventListener("scroll", markCut, { passive: true });
+      window.addEventListener("resize", markCut);
+      R.markCut = markCut;
       var panelsWrap = el("div", { class: "run-panels" });
       TABS.forEach(function (t) {
         var b = el("button", { type: "button", role: "tab", id: "tab-" + t.id, "aria-controls": "panel-" + t.id, class: "run-tab" }, t.label);
@@ -336,7 +364,11 @@
       R.settingsFoldFor = null;
       R.stageNote = el("p", { class: "muted small", id: "runStageNote" });
       // Review fixes (R2): "Needs you" sits above the card in place, so it is on the first screen at every stage.
-      UI.append(o.runBox, [parts.strip, parts.next, parts.needs, R.inPlace, el("div", { class: "run-tabs-wrap" }, [tablist, panelsWrap])]);
+      // Console polish (D5): the retention banner, once, at the top of the view.
+      R.banner = el("div", { class: "run-banner", id: "runRetentionBanner", role: "alert" });
+      R.banner.hidden = true;
+      R.tabsWrap = el("div", { class: "run-tabs-wrap", id: "runTabsWrap" }, [tabScroller, panelsWrap]);
+      UI.append(o.runBox, [R.banner, parts.strip, parts.next, parts.needs, R.inPlace, R.tabsWrap]);
       parts.needs.hidden = true;
       R.boxes = o;
 
@@ -353,6 +385,19 @@
           R.pointers[key] = el("p", { class: "muted small run-pointer", "data-part": name }, [(TITLES[name] || name) + (where === "inplace" ? " is shown above, under the next action. " : " is on the Run tab at this stage. "), go]);
         }
         return R.pointers[key];
+      }
+      // The bottom of the sticky top bar (0 when it scrolls away): a part above it is out of sight.
+      function barBottom() {
+        var bar = document.querySelector(".topbar");
+        if (!bar || !window.getComputedStyle || window.getComputedStyle(bar).position !== "sticky") return 0;
+        return Math.max(0, bar.getBoundingClientRect().bottom);
+      }
+      // Console polish review (R1): after a scroll to the start, a part still under the top bar (taller on a
+      // narrow window than the landing offset in lab.css allows for) is moved down just below it.
+      function clearBar(node) {
+        if (!node || !node.getBoundingClientRect) return;
+        var under = barBottom() + 8 - node.getBoundingClientRect().top;
+        if (under > 0) window.scrollBy(0, -under);
       }
       // Put `nodes` into `box` in order, moving only the nodes that are out of place.
       function place(box, nodes) {
@@ -444,6 +489,25 @@
           try { history.replaceState(null, "", location.pathname + location.search + hash); } catch (e) { /* the address stays */ }
         }
         layout(null);
+        if (opts.user && R.view === "run") {
+          // Console polish (D7): the chosen tab in the row's view.
+          var b = R.tabButtons[R.tab];
+          if (b && b.scrollIntoView) b.scrollIntoView({ block: "nearest", inline: "nearest" });
+          markCut();
+          // Console polish (D6): a tab chosen while the page is scrolled down lands with its top in view, not
+          // deep in the previous tab's scroll: the Run tab at the top of the page (the strip and the next
+          // action), any other with the tab row just under the top bar.
+          if (!opts.noScroll) {
+            var top = R.tabsWrap.getBoundingClientRect().top;
+            if (R.tab === "run") { if (window.scrollY > 0) window.scrollTo(0, 0); }
+            else if (top < barBottom() || top > (window.innerHeight || 800) * 0.4) { R.tabsWrap.scrollIntoView({ block: "start" }); clearBar(R.tabsWrap); }
+          }
+        }
+        // Console polish (D1): All controls shows the adjudication card's folds open, as the page was.
+        if (changedView && ctx.parts.adjudication) {
+          ctx.adjFolds = {};
+          Array.prototype.forEach.call(ctx.parts.adjudication.querySelectorAll("details.adj-fold"), function (d) { d.open = R.view === "all" || d.hasAttribute("data-open-default"); });
+        }
         // The Settings card is grouped in the Run view only: the next poll redraws it (unless it is being edited).
         if (changedView) core.pollNow(true);
       }
@@ -456,7 +520,7 @@
         if (where !== "inplace") {
           var tab = where === "run" || where === "fold" ? "run" : (TAB_IDS[where] ? where : null);
           if (!tab) { var home = TABS.filter(function (t) { return (TAB_PARTS[t.id] || []).indexOf(name) >= 0; })[0]; tab = home ? home.id : "run"; }
-          select("run", tab, { user: true });
+          select("run", tab, { user: true, noScroll: true });
           if (R.placeOf[name] === "fold") R.fold.open = true;
           if (R.placeOf[name] === "settings" && name === "settings") R.settingsFold.open = true;
         }
@@ -464,7 +528,37 @@
         var target = selector ? node.querySelector(selector) : null;
         var focusable = target && /^(INPUT|TEXTAREA|SELECT|BUTTON|A)$/.test(target.tagName) ? target : null;
         var head = R.heads[name];
-        (target || head || node).scrollIntoView({ block: "start" });
+        // Console polish (D6): the top of the part (its heading) comes into view first; the field or button
+        // it leads to is then brought in only if it would still be below the screen.
+        (head || node).scrollIntoView({ block: "start" });
+        clearBar(head || node);
+        // Console polish review (R1): the field is brought up only as far as the heading stays below the top
+        // bar; only a field still out of sight after that is scrolled to, heading or not.
+        if (target) {
+          var vh = window.innerHeight || document.documentElement.clientHeight;
+          var r = target.getBoundingClientRect();
+          if (r.bottom > vh) {
+            var room = head ? Math.max(0, head.getBoundingClientRect().top - (barBottom() + 8)) : Infinity;
+            if (r.bottom - vh <= room) window.scrollBy(0, r.bottom - vh);
+            else {
+              // Verification fixes (B5): the field cannot come up with the heading still below the bar, so its own
+              // item (a request's line and text) is put just below the bar instead, the field under it; only a
+              // field too far below its item for both is brought up by itself. Verification fixes (F1): a field
+              // that starts on the screen but would stay cut at the foot is brought up the same way, when the
+              // heading then goes wholly above the screen (never left behind the bar).
+              var item = target.closest ? target.closest(".queue-item") : null;
+              var it = item ? item.getBoundingClientRect() : null;
+              var top = barBottom() + 8;
+              var fits = it && it.top > top && r.bottom - it.top <= vh - top;
+              if (r.top > vh - 48) {
+                if (fits) window.scrollBy(0, it.top - top);
+                else target.scrollIntoView({ block: "nearest" });
+              }
+              else if (fits && (!head || head.getBoundingClientRect().bottom - (it.top - top) <= 0)) window.scrollBy(0, it.top - top);
+              else if (room) window.scrollBy(0, room);
+            }
+          }
+        }
         if (focusable) focusable.focus({ preventScroll: true });
         else if (head) head.focus({ preventScroll: true });
       }
@@ -475,13 +569,37 @@
         R.lastS = s;
         // All controls shows none of the Run view's own parts: they are drawn while the Run view is shown
         // (switching views asks for a fresh poll at once).
-        if (R.view === "run") { strip(ctx, s); nextAction(ctx, s); needs(ctx, s, ai); earlier(ctx, s); notesNote(ctx); tabCounts(R, s, ai); }
+        if (R.view === "run") { banner(ctx, s); strip(ctx, s); nextAction(ctx, s); needs(ctx, s, ai); earlier(ctx, s); notesNote(ctx); tabCounts(R, s, ai); R.markCut(); }
         layout(s);
       };
       return R;
     }
 
     // ---------------------------------------------------------------- the status strip
+
+    // The side's own clock (its deadline is the turn's plus any extra time it was given), in seconds left
+    // at the payload's time, or null.
+    function sideSecondsLeft(s, side) {
+      var v = ((s.timer || {}).sides || {})[side];
+      if (!v) return null;
+      if (v.running && v.endsAt && s.now) return (Date.parse(v.endsAt) - Date.parse(s.now)) / 1000;
+      return typeof v.remainingSeconds === "number" ? v.remainingSeconds : null;
+    }
+    // The last time notice the platform sent the side in this turn (the Timer card lists them all), and
+    // whether its screens have stopped showing it because time was added (as the server's own rule).
+    function lastNotice(s, side, turn) {
+      var list = (Array.isArray(s.timeNotices) ? s.timeNotices : []).filter(function (x) { return x.side === side && Number(x.turn) === Number(turn) && x.at; });
+      if (!list.length) return null;
+      var n = list[list.length - 1];
+      var left = sideSecondsLeft(s, side);
+      return { text: n.text, at: n.at, mark: n.mark, stale: left !== null && left > Number(n.mark) * 60 + 1 };
+    }
+    // The sides whose own clock differs from the turn clock (extra time for one side).
+    function sideClocksDiffer(s) {
+      var t = s.timer || {};
+      var tSides = t.sides || {};
+      return groupSides(s).filter(function (k) { return tSides[k] && (tSides[k].extraSeconds || (t.endsAt && tSides[k].endsAt && tSides[k].endsAt !== t.endsAt)); });
+    }
 
     function sideLine(s, side) {
       var live = ((s.live && s.live.sides) || {})[side] || {};
@@ -508,7 +626,11 @@
       var q = live.queues || {};
       var waiting = (q.hotlineHeld || 0) + (q.requests || 0) + (q.clarifications || 0);
       bits.push(waiting ? waiting + " waiting for you" : "nothing waiting");
-      return { side: side, name: fshape.sideName(s, side), text: bits.join(" · "), warn: !!waiting || (w && !w.connected) || (!w && live.mode !== "any" && core.isTurnStage(s.stage)) };
+      // Console polish (D10): the platform's last time notice to the side this turn, and whether its screens
+      // still show it (extra time given since takes it off them).
+      var notice = playing ? lastNotice(s, side, turn) : null;
+      if (notice) bits.push("told \u201c" + notice.text + "\u201d at " + String(notice.at).slice(11, 19) + " UTC" + (notice.stale ? " (no longer shown: time was added since)" : ""));
+      return { side: side, name: fshape.sideName(s, side), text: bits.join(" · "), warn: !!waiting || (w && !w.connected) || (!w && live.mode !== "any" && core.isTurnStage(s.stage)), waiting: waiting };
     }
 
     function strip(ctx, s) {
@@ -517,8 +639,12 @@
       var lines = groupSides(s).map(function (k) { return sideLine(s, k); });
       var sim = Object.keys(fshape.sides(s)).filter(function (k) { return fshape.sides(s)[k].kind === "simulated"; });
       var provider = fshape.provider(s);
-      core.renderIfChanged(ctx, "strip", [s.label, s.id, fshape.scenarioLabel(s), s.scenario && s.scenario.status, s.condition, s.mode, provider, !!settings.rehearsal, s.status, s.stage,
-        [t.turnMinutes, !!t.running, !!t.paused, t.endsAt, !!(t.expired || t.expiredAt)], lines, sim], function (node) {
+      var tSides = t.sides || {};
+      var differ = core.isTurnStage(s.stage) && s.status !== "closed" ? sideClocksDiffer(s) : [];
+      var retentionSeen = retentionNeeded(s) && ctx.run.bannerHidden;
+      var narrow = !!(window.matchMedia && window.matchMedia("(max-width: 600px)").matches);
+      core.renderIfChanged(ctx, "strip", [s.label, s.id, fshape.scenarioLabel(s), s.scenario && s.scenario.status, s.condition, s.mode, provider, fshape.mockBadge(s), !!settings.rehearsal, s.status, s.stage,
+        [t.turnMinutes, !!t.running, !!t.paused, t.endsAt, !!(t.expired || t.expiredAt)], lines, sim, differ.map(function (k) { var v = tSides[k]; return [k, v.extraSeconds, v.endsAt, !!v.running, !!v.paused, v.remainingSeconds, !!v.expired]; }), retentionSeen, narrow], function (node) {
         var status = core.partStatus(ctx, "strip");
         var inTurn = core.isTurnStage(s.stage) && s.status !== "closed";
         function act(action, body, done) {
@@ -527,8 +653,20 @@
         var clockButtons = [];
         if (inTurn && !t.endsAt) { var start = el("button", { type: "button", class: "btn btn-small" }, "Start the clock"); start.addEventListener("click", function () { act("start", { minutes: t.turnMinutes || 15 }, "Timer started."); }); clockButtons.push(start); }
         if (inTurn && (t.paused || (t.running && !t.expiredAt))) { var pause = el("button", { type: "button", class: "btn btn-small", id: "runPause" }, t.paused ? "Resume" : "Pause"); pause.addEventListener("click", function () { act(t.paused ? "resume" : "pause", null, t.paused ? "Timer resumed." : "Timer paused."); }); clockButtons.push(pause); }
-        if (inTurn && t.endsAt) { var ext = el("button", { type: "button", class: "btn btn-small", id: "runExtend" }, "Add 5 minutes"); ext.addEventListener("click", function () { act("extend", { minutes: 5 }, "Timer extended by 5 minutes for both sides."); }); clockButtons.push(ext); }
+        if (inTurn && t.endsAt) { var ext = el("button", { type: "button", class: "btn btn-small", id: "runExtend" }, "Add 5 minutes"); ext.addEventListener("click", function () { act("extend", { minutes: 5 }, "Timer extended by 5 minutes" + (groupSides(s).length > 1 ? " for both sides." : ".")); }); clockButtons.push(ext); }
         ctx.runClock = el("strong", { class: "mono", id: "runClock" }, core.timerLeftText(t));
+        // Console polish (D10): where a side has its own extra time, its own clock beside the turn clock.
+        var sideClockNodes = differ.map(function (k) {
+          var v = tSides[k] || {};
+          var left = el("strong", { class: "mono", id: "runSideClock-" + k });
+          var c = core.countdown();
+          if (v.running && v.endsAt) c.sync(v.endsAt, s.now); else c.freeze(typeof v.remainingSeconds === "number" ? v.remainingSeconds : null);
+          core.onSecond(left, function () {
+            var l = c.left();
+            left.textContent = v.expired || (v.running && l !== null && l <= 0) ? "time is up" : (v.paused ? "paused, " + UI.mmss(l || 0) + " left" : (l === null ? "not started" : UI.mmss(l)));
+          });
+          return el("span", { class: "run-side-clock", "data-side": k }, [" · " + fshape.sideName(s, k) + ": ", left, v.extraSeconds ? " (with " + UI.mmss(v.extraSeconds) + " extra)" : ""]);
+        });
         UI.append(node, [
           el("div", { class: "run-strip-head" }, [
             el("h1", { id: "runTitle" }, s.label || s.id),
@@ -537,21 +675,56 @@
               s.scenario && s.scenario.status === "draft" ? el("span", { class: "badge is-red" }, "DRAFT content") : null,
               el("span", { class: "badge is-amber" }, "Condition " + (s.condition || "?")),
               el("span", { class: "badge" }, (s.mode || "duel") + " mode"),
-              provider === "mock" ? el("span", { class: "badge is-red" }, "MOCK PROVIDER") : null,
+              fshape.mockBadge(s) ? el("span", { class: "badge is-red", "data-mock": "strip" }, fshape.mockBadge(s)) : null,
               settings.rehearsal ? el("span", { class: "badge is-red" }, "Rehearsal") : null,
+              retentionSeen ? el("span", { class: "badge is-red", id: "runRetentionBadge", title: "No basis is recorded for sending participants' text to the model provider" }, "No retention basis") : null,
               s.status === "closed" ? el("span", { class: "badge is-red" }, "Closed") : null
             ])
           ]),
           el("div", { class: "run-strip-clock" }, [
-            el("p", null, ["Stage: ", el("strong", { id: "runStage" }, core.stageName(s.stage)), inTurn ? " · Turn clock: " : "", inTurn ? ctx.runClock : null]),
+            el("p", null, ["Stage: ", el("strong", { id: "runStage" }, core.stageName(s.stage)), inTurn ? " · Turn clock: " : "", inTurn ? ctx.runClock : null].concat(sideClockNodes)),
             clockButtons.length ? el("div", { class: "actions" }, clockButtons) : null
           ]),
-          el("ul", { class: "run-sides" }, lines.map(function (l) { return el("li", { "data-side": l.side, class: l.warn ? "is-warn" : null }, [el("strong", null, l.name + ": "), l.text]); }).concat(sim.map(function (k) {
-            return el("li", { "data-side": k }, [el("strong", null, fshape.sideName(s, k) + ": "), "played by the simulated adversary"]);
-          }))),
+          sidesNode(),
           status
         ]);
+        // Console polish (D7): at 600 px and below the side lines fold under one line that sums them up, so
+        // the next action and its sentence stay on the first screen; Control opens it on demand (kept open
+        // through the strip's redraws).
+        function sidesNode() {
+          var list = el("ul", { class: "run-sides" }, lines.map(function (l) { return el("li", { "data-side": l.side, class: l.warn ? "is-warn" : null }, [el("strong", null, l.name + ": "), l.text]); }).concat(sim.map(function (k) {
+            return el("li", { "data-side": k }, [el("strong", null, fshape.sideName(s, k) + ": "), "played by the simulated adversary"]);
+          })));
+          if (!narrow) return list;
+          var waiting = lines.reduce(function (a, l) { return a + (l.waiting || 0); }, 0);
+          var warn = lines.some(function (l) { return l.warn; });
+          var fold = el("details", { class: "run-sides-fold" + (warn ? " is-warn" : ""), id: "runSidesFold" }, [el("summary", null, plural(lines.length + sim.length, "side") + (waiting ? " · " + waiting + " waiting for you" : (warn ? " · something to look at" : "")) + " (details)"), list]);
+          if (ctx.run.sidesOpen) fold.open = true;
+          fold.addEventListener("toggle", function () { ctx.run.sidesOpen = fold.open; });
+          return fold;
+        }
       });
+    }
+
+    // ---------------------------------------------------------------- the retention banner
+
+    // Console polish (D5): shown once at the top of the Run view while the session needs a retention basis
+    // and has none. "Hide this banner" hides it for this browser tab; a badge in the status strip and the
+    // warning in This session (Settings) remain.
+    function banner(ctx, s) {
+      var R = ctx.run;
+      var key = "console.retentionBanner." + s.id;
+      if (R.bannerHidden === undefined) R.bannerHidden = core.store.get(key) === "hidden";
+      var show = retentionNeeded(s) && !R.bannerHidden;
+      R.banner.hidden = !show;
+      if (!show || R.banner.firstChild) return;
+      var hide = el("button", { type: "button", class: "btn btn-small btn-quiet", id: "runRetentionHide" }, "Hide this banner");
+      hide.addEventListener("click", function () { R.bannerHidden = true; core.store.set(key, "hidden"); R.banner.hidden = true; core.pollNow(true); });
+      UI.append(R.banner, [
+        el("p", null, [el("strong", { class: "run-banner-long" }, "No basis is recorded for sending participants' text to the model provider. Do not run this session with participants."),
+          el("strong", { class: "run-banner-short" }, "No retention basis recorded: not for participants."), " ", hide]),
+        el("p", { class: "small run-banner-more" }, "The owner records it on the server (belfer-lab-setup retention); the Pre-flight page says what is recorded. Hidden, it stays as a badge above and under Settings (This session).")
+      ]);
     }
 
     // ---------------------------------------------------------------- the next action
@@ -565,12 +738,41 @@
       if (R.movedShown) { R.movedShown -= 1; if (!R.movedShown && /^Stage is now /.test(line.textContent)) line.textContent = ""; }
       // Review fixes (R4): a confirmation drawn for a stage another console has since left is closed, and
       // the line says why, so Control is never asked to confirm a move the page no longer shows.
+      // Verification fixes (B2): the line claims nothing about who moved the stage (this console may have, from
+      // another card); a focus left inside the closed question goes to the next action once it is redrawn.
+      var refocus = false, refocusIfLost = false;
       var open = ctx.parts.next.querySelector(".confirm-text");
       if (open && R.nextDrawnFor && R.nextDrawnFor !== s.stage + "|" + s.status) {
         var cancel = Array.prototype.filter.call(open.parentNode.querySelectorAll("button"), function (b) { return b.textContent === "Cancel"; })[0];
         if (cancel) {
+          if (open.parentNode.contains(document.activeElement)) refocus = true;
           cancel.click();
-          line.textContent = "The stage was changed on another console: it is now " + core.stageName(s.stage) + ". Nothing was done here.";
+          line.textContent = "The stage is now " + core.stageName(s.stage) + ", so the question here was closed. It did nothing.";
+          R.keepNextStatus = "refused";
+        }
+      }
+      // Console polish review (R4): a card's own confirmation that the next action opened (D2) is closed
+      // once the next action has moved on (another console did it), and the line says what happened.
+      var opened = R.cardConfirm;
+      if (opened && (!opened.wrap.isConnected || !opened.wrap.querySelector(".confirm-text"))) R.cardConfirm = opened = null;
+      if (opened && (opened.label !== plan.label || opened.drawnFor !== s.stage + "|" + s.status)) {
+        var no = Array.prototype.filter.call(opened.wrap.querySelectorAll("button"), function (b) { return b.textContent === "Cancel"; })[0];
+        R.cardConfirm = null;
+        if (no) {
+          if (opened.wrap.contains(document.activeElement)) refocus = true;
+          // Verification fixes (F7): the focus in the card that holds the question (the narrative box, say)
+          // goes to the next action too, once the card is redrawn and the box it was in is gone.
+          else if (ctx.parts[opened.card] && ctx.parts[opened.card].contains(document.activeElement)) refocusIfLost = true;
+          no.click();
+          // Verification fixes (B2): each sentence true whoever made the change. The Publish sentence only once
+          // the report-back of the question's own turn is out; a changed stage is named, with no claim about
+          // another console; otherwise the step named is no longer the next step.
+          var pubTurn = /^statements(\d+)\|/.exec(opened.drawnFor || "");
+          line.textContent = opened.card === "adjudication" && /^Publish/.test(opened.label) && pubTurn && reportBackOut(s, Number(pubTurn[1]))
+            ? "The report-back was published on another console, so the Publish question here was closed. Anything typed here was not sent: to add it, use Correct in the Adjudication card."
+            : opened.drawnFor !== s.stage + "|" + s.status
+            ? "The stage is now " + core.stageName(s.stage) + ", so the question here was closed. It did nothing" + (opened.card === "adjudication" ? "; anything typed is still in the Adjudication card." : ".")
+            : "\u201c" + opened.label + "\u201d is no longer the next step: it was done or changed while the question was open, so the question here was closed. It did nothing.";
           R.keepNextStatus = "refused";
         }
       }
@@ -596,7 +798,19 @@
             // The card's own button, so its confirmation, warnings and override are the ones it always had.
             var own = Array.prototype.filter.call(ctx.parts[plan.card].querySelectorAll("button"), function (b) { return plan.buttons.indexOf(b.textContent) >= 0 && !b.disabled; })[0];
             if (!own) { status.textContent = "Use the " + (TITLES[plan.card] || plan.card) + " card below."; ctx.run.jump(plan.card); return; }
+            var wrap = own.parentNode;
             own.click();
+            // Console polish (D2): the card's own confirmation may open far below (the Adjudication card's
+            // Publish): bring it into view and put the focus on its confirming button.
+            var question = wrap && wrap.querySelector ? wrap.querySelector(".confirm-text") : null;
+            if (question) {
+              // Console polish (D3): Escape there gives the focus back to this button, which opened it.
+              wrap.returnFocusTo = button;
+              R.cardConfirm = { wrap: wrap, label: plan.label, card: plan.card, drawnFor: s.stage + "|" + s.status };
+              wrap.scrollIntoView({ block: "center" });
+              var yes = wrap.querySelector("button.btn-primary");
+              if (yes) yes.focus({ preventScroll: true });
+            }
           });
         }
         function go() {
@@ -623,6 +837,11 @@
         ctx.run.keepNextStatus = false;
         if (changed && ctx.run.view === "run") setTimeout(function () { if (node.getBoundingClientRect().top < 0) ctx.parts.strip.scrollIntoView({ block: "start" }); }, 0);
       });
+      if (refocus) { var nb = document.getElementById("nextAction"); if (nb) nb.focus({ preventScroll: true }); }
+      if (refocusIfLost) setTimeout(function () {
+        var a = document.activeElement;
+        if (!a || a === document.body || !a.isConnected) { var nb2 = document.getElementById("nextAction"); if (nb2) nb2.focus({ preventScroll: true }); }
+      }, 0);
     }
 
     // ---------------------------------------------------------------- "Needs you"
@@ -683,8 +902,18 @@
       R.tabButtons.system.textContent = "The system" + (sys.length ? " (" + sys.length + ")" : "");
     }
 
-    // nextPlan, stagePlan and sideLine are also read by lab-server/test/console-run.test.js.
-    var api_ = { build: build, nextPlan: nextPlan, stagePlan: stagePlan, sideLine: sideLine };
+    // Console polish review (R2): of a session's step-time overruns (the server's stepOverruns), only the
+    // turns still to open. A turn already opened, and a session at the survey, the debrief or closed, can
+    // no longer be corrected, so the Pre-flight row leaves them out. Returns null for a session past play.
+    function pendingStepOverruns(full) {
+      if (!full || full.status === "closed" || ["survey", "debrief", "closed"].indexOf(full.stage) >= 0) return null;
+      var opened = full.turnReleasedAt || {};
+      return (Array.isArray(full.stepOverruns) ? full.stepOverruns : []).filter(function (x) { return !opened[String(x.turn)]; });
+    }
+
+    // nextPlan, stagePlan, sideLine, needsItems, retentionNeeded and pendingStepOverruns are also read by
+    // lab-server/test/console-run.test.js.
+    var api_ = { build: build, nextPlan: nextPlan, stagePlan: stagePlan, sideLine: sideLine, needsItems: needsItems, retentionNeeded: retentionNeeded, pendingStepOverruns: pendingStepOverruns };
     return api_;
   };
   window.LabRunView.MAP = MAP;
