@@ -84,6 +84,21 @@
 
     // Text typed into a channel's box survives a move between screens (each screen builds its own card).
     var typed = {};
+    // Small fixes after release 4 (dissent stored once): the clientId of each dissent box (by the same key as
+    // its text) and the text it was last sent with, so a press repeated after a lost reply sends the same one.
+    var dissentIds = {};
+    // The review of release 5 (finding 4): every screen builds its own dissent card (Decision, Review, the
+    // statement, the submitted screen), so the send in flight and the cards that show the box are kept here, by
+    // the box's key, not in one card: a card built while another card's send is in flight joins that send, and
+    // every card still on the page hears its result (dissentSends: key -> { text, promise }; dissentCards:
+    // key -> the cards built for it).
+    var dissentSends = {};
+    var dissentCards = {};
+    function randomId() {
+      var bytes = new Uint8Array(16);
+      crypto.getRandomValues(bytes);
+      return "d" + Array.prototype.map.call(bytes, function (b) { return ("0" + b.toString(16)).slice(-2); }).join("");
+    }
     // Counter-proposal boxes the team has opened, by session and proposal (WP4 review fixes).
     var counterOpen = {};
     function keepTyped(input, key) {
@@ -557,7 +572,8 @@
       var def = core.leverDefs(me).decision.dissent || { label: "Record a dissent", maxWords: 80 };
       var max = def.maxWords || 80;
       var input = el("textarea", { id: "dissent-" + turn, rows: "3" });
-      var clear = keepTyped(input, core.sessionId(me) + ".dissent." + turn);
+      var typedKey = core.sessionId(me) + ".dissent." + turn;
+      keepTyped(input, typedKey);
       var count = el("span", { class: "count" });
       countLine(count, input.value, max);
       input.addEventListener("input", function () { countLine(count, input.value, max); });
@@ -567,25 +583,57 @@
       // send(): records what the box holds (POST /api/me/dissent). It is the card's own button's action, and
       // Review's Submit calls it first when the box holds unsent text (release 4, review S1), so a dissent
       // typed on Review is recorded with the group's advice. The promise rejects with the line shown.
+      // Small fixes after release 4 (dissent stored once): one send at a time for the box's key, whichever card
+      // asks: while a send of the same text is in flight every caller (a card's Confirm, Review's Submit, a card
+      // built on another screen meanwhile) gets the same promise and no second request goes out; a box whose
+      // text was changed while a send was in flight is sent once that send has ended, as a dissent of its own,
+      // so an edit is never dropped. Each dissent carries a clientId, kept while the text sent is the same and
+      // replaced after a success, so a press repeated after a lost reply is recognised by the server and stored
+      // once. When a send succeeds, every card of the key that still holds exactly the text sent is emptied.
+      var closed = false;
+      var self = {
+        input: input,
+        busy: function () { button.setDisabled(closed || !!dissentSends[typedKey]); },
+        recorded: function (text, res) {
+          if (input.value.trim() === text) { input.value = ""; countLine(count, "", max); }
+          note.textContent = "Dissent recorded.";
+          var d = cur.dissents || (cur.dissents = {});
+          var id = res && res.id;
+          // A dissent already listed (a repeat the server knew, or another card's listing) is listed once.
+          if (!(id && (d[turn] || []).some(function (x) { return x.id === id; }))) d[turn] = (d[turn] || []).concat([{ id: id, t: new Date().toISOString(), text: text }]);
+          update(cur);
+        },
+        failed: function (line) { note.textContent = line; }
+      };
+      // The cards of this key still on the page, and this one (a card whose screen has gone is dropped).
+      dissentCards[typedKey] = (dissentCards[typedKey] || []).filter(function (c) { return c.input.isConnected; }).concat([self]);
+      function cards() {
+        var list = dissentCards[typedKey] || [];
+        return list.indexOf(self) < 0 ? list.concat([self]) : list;
+      }
       function send() {
         var text = input.value.trim();
         if (!text) { note.textContent = "Write the dissent first."; return Promise.reject(new Error(note.textContent)); }
         if (UI.wordCount(text) > max) { note.textContent = "The dissent is over " + max + " words."; return Promise.reject(new Error(note.textContent)); }
-        button.setDisabled(true);
-        return api("POST", "/api/me/dissent", { turn: turn, text: text }).then(function (res) {
-          clear();
-          countLine(count, "", max);
-          note.textContent = "Dissent recorded.";
-          var d = cur.dissents || (cur.dissents = {});
-          d[turn] = (d[turn] || []).concat([{ id: res && res.id, t: new Date().toISOString(), text: text }]);
-          button.setDisabled(false);
-          update(cur);
+        var running = dissentSends[typedKey];
+        if (running) return running.text === text ? running.promise : running.promise.then(function () { return send(); }, function () { return send(); });
+        var sent = dissentIds[typedKey];
+        if (!sent || sent.text !== text) sent = dissentIds[typedKey] = { text: text, clientId: randomId() };
+        var promise = api("POST", "/api/me/dissent", { turn: turn, text: text, clientId: sent.clientId }).then(function (res) {
+          delete dissentSends[typedKey];
+          if (dissentIds[typedKey] === sent) delete dissentIds[typedKey];
+          if (String(typed[typedKey] || "").trim() === text) delete typed[typedKey];
+          cards().forEach(function (c) { c.recorded(text, res); c.busy(); });
           core.pollNow(true);
         }, function (err) {
-          button.setDisabled(false);
-          note.textContent = err.code === "statements_released" ? "The report-back for this turn is out, so no dissent can be recorded for it now." : "Could not record the dissent: " + err.message;
-          throw new Error(note.textContent);
+          delete dissentSends[typedKey];
+          var line = err.code === "statements_released" ? "The report-back for this turn is out, so no dissent can be recorded for it now." : "Could not record the dissent: " + err.message;
+          cards().forEach(function (c) { c.failed(line); c.busy(); });
+          throw new Error(line);
         });
+        dissentSends[typedKey] = { text: text, promise: promise };
+        cards().forEach(function (c) { c.busy(); });
+        return promise;
       }
       var button = UI.confirmButton(def.label || "Record a dissent", "Record this dissent against the group's decision for Turn " + turn + "? It cannot be withdrawn.", function () {
         send().catch(function () {});
@@ -602,8 +650,9 @@
       function update(me2) {
         cur = me2;
         var items = (me2.dissents && me2.dissents[turn]) || [];
-        var closed = !!(me2.statementsReleased && me2.statementsReleased[turn]) || shape.stage(me2) !== "turn" + turn;
-        button.setDisabled(closed);
+        closed = !!(me2.statementsReleased && me2.statementsReleased[turn]) || shape.stage(me2) !== "turn" + turn;
+        // Small fixes after release 4 (dissent stored once): a poll never re-enables the button mid-send.
+        self.busy();
         input.disabled = closed;
         var json = JSON.stringify(items);
         if (json === lastJson) return;
@@ -698,7 +747,7 @@
     }
 
     // Part C (C4): a tab given another team's or another session's code forgets what was typed here (app.js forgetTab).
-    function forget() { typed = {}; counterOpen = {}; announced = {}; }
+    function forget() { typed = {}; dissentIds = {}; dissentSends = {}; dissentCards = {}; counterOpen = {}; announced = {}; }
 
     return {
       forget: forget,
