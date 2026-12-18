@@ -41,6 +41,13 @@
   var API_BASE = (CONFIG.apiBase || "").replace(/\/+$/, "");
   var POLL_MS = Number(CONFIG.pollMs) || 3000;
   var AUTOSAVE_MS = 400;
+  // Small fixes after release 4 (older pages are told to reload): the generation of these pages, sent with
+  // every create (the console's New session and New run), so a server that needs newer pages refuses an
+  // older console (409 client_outdated) instead of making a session its teams could not play. Release 5 is 5.
+  // It travels in the address (?pages=5), never in the body: a server of release 4 or earlier ignores the
+  // address of a create and refuses a body field it does not know, so these pages still create sessions on
+  // a server that has been rolled back. It moves only together with the server's PAGES_FOR_CREATE.
+  var PAGES = 5;
 
   // Everything that identifies the session lives in sessionStorage only (never localStorage).
   var store = {
@@ -90,6 +97,8 @@
   // never an answer). It lasts 12 hours from joining, and goes at once on the phone's own Sign out, when the
   // session closes (the server answers 401) and when another code is entered. Control's Sign out does not list a
   // phone (review S6): Control frees its table number, which a kept sign-in can take again (docs/run-sheet.md).
+  // Small fixes after release 4 (FREE signs the phone out): no longer: freeing the number ends the phone's
+  // sign-in on the server (401 signed_out), so the kept sign-in is forgotten and cannot take it back.
   // Review fixes (PH-1): another tab or a private window of the same browser takes it only once its user says
   // it is that table number (renderPhoneReturn). Only the phone route uses it: a
   // team's screen keeps its sign-in in its own tab as before.
@@ -201,9 +210,16 @@
   // (or deleting) the session, so for those roles the 401 means the session is over and the screen
   // says so; the "closed" marker keeps that screen through a reload. A facilitator's 401 (a code
   // removed from FACILITATOR_CODES) returns to the gate as before.
-  function unauthorised() {
+  // Small fixes after release 4 (FREE signs the phone out): Control's Free ends the sign-in of the device
+  // that held a table number (401 signed_out); that device is not told the session has closed, but goes
+  // back to the code box with a line that says why (its kept sign-in is forgotten by signOut, as on any 401).
+  function unauthorised(code) {
     var role = auth.role();
     auth.signOut();
+    if (code === "signed_out" && role === "group") {
+      renderGate({ participant: isParticipantRoute(), message: "The facilitators signed this device out. Enter your group's access code again" + (isParticipantRoute() ? ", then choose your table number." : ".") });
+      return;
+    }
     if (role === "group" || role === "observer") {
       store.set("closed", "1");
       renderClosed();
@@ -236,7 +252,7 @@
         var data = null;
         try { data = text ? JSON.parse(text) : null; } catch (e) { data = null; }
         if (response.status === 401 && !opts.noAuth) {
-          unauthorised();
+          unauthorised(data && data.error);
           throw apiError(401, data || { error: "invalid_code" });
         }
         // WP5 review fixes: a phone's table number held by another device (seat_binding): the phone
@@ -256,7 +272,13 @@
   function download(path, filename) {
     var token = auth.token();
     return fetch(API_BASE + path, { headers: { "Authorization": "Bearer " + token }, cache: "no-store" }).then(function (response) {
-      if (response.status === 401) { unauthorised(); throw apiError(401, {}); }
+      // Small fixes after release 4: the 401's code reaches unauthorised(), as api() gives it, so a device the
+      // facilitators signed out is told so here too and not that the session has closed.
+      if (response.status === 401) return response.text().then(function (text) {
+        var refused = null; try { refused = JSON.parse(text); } catch (e) { /* not JSON */ }
+        unauthorised(refused && refused.error);
+        throw apiError(401, refused || {});
+      });
       if (!response.ok) return response.text().then(function (text) {
         var data = null; try { data = JSON.parse(text); } catch (e) { /* not JSON */ }
         throw apiError(response.status, data || {});
@@ -286,7 +308,13 @@
       body: JSON.stringify(body),
       cache: "no-store"
     }).then(function (response) {
-      if (response.status === 401) { unauthorised(); throw apiError(401, {}); }
+      // Small fixes after release 4: the 401's code reaches unauthorised(), as api() gives it, so a device the
+      // facilitators signed out is told so here too and not that the session has closed.
+      if (response.status === 401) return response.text().then(function (text) {
+        var refused = null; try { refused = JSON.parse(text); } catch (e) { /* not JSON */ }
+        unauthorised(refused && refused.error);
+        throw apiError(401, refused || {});
+      });
       if (!response.ok) return response.text().then(function (text) {
         var data = null; try { data = JSON.parse(text); } catch (e) { /* not JSON */ }
         throw apiError(response.status, data || {});
@@ -3081,7 +3109,8 @@
           setGroupStep(me, turn, "statement");
           pollNow(true);
         }, function (err) {
-          error.textContent = "Could not submit: " + err.message;
+          // Small fixes after release 4 (older pages are told to reload): the server's own line, as it is.
+          error.textContent = err.code === "client_outdated" ? err.message : "Could not submit: " + err.message;
           submit.setDisabled(false);
         });
       }, { class: "btn-primary", yesLabel: "Submit", before: function () { return !notReady(); }, extra: function () { return dissentPending() ? el("span", { class: "confirm-text" }, "The dissent typed above is recorded with it.") : null; } });
@@ -3461,6 +3490,10 @@
     var seat = (body && body.seat) || auth.participant();
     store.remove("participant");
     store.set("seatRefused", seat);
+    // Small fixes after release 4: the number was freed by the facilitators from this sign-in (a team screen's
+    // own phone page: the server's 409 says freed), which the screen says in place of "already in use".
+    if (body && body.freed) store.set("seatFreed", "1"); else store.remove("seatFreed");
+    store.remove("seatChosen");
     phoneKeep.save();
     route();
   }
@@ -3470,10 +3503,11 @@
     clearTopBar();
     // Keyed on the refusal, so the screen redraws with the message when a number is refused.
     var refused = store.get("seatRefused");
-    show("p:table" + (refused ? ":" + refused : ""), function (root) {
+    var freed = !!(refused && store.get("seatFreed"));
+    show("p:table" + (refused ? ":" + refused + (freed ? ":freed" : "") : ""), function (root) {
       var select = el("select", { id: "tableNumber", required: true }, [el("option", { value: "" }, "Choose")]);
       for (var i = 1; i <= 12; i++) select.appendChild(el("option", { value: "P" + i }, "P" + i));
-      var error = el("div", { class: "notice is-error", role: "alert", id: "seatRefused" }, refused ? "Table number " + refused + " is already in use on another device in this session. Check the number on the card in front of you and choose it again. If " + refused + " is yours, ask the facilitators to free it." : "");
+      var error = el("div", { class: "notice is-error", role: "alert", id: "seatRefused" }, !refused ? "" : freed ? "The facilitators freed table number " + refused + ", so this device no longer holds it. Choose the number on the card in front of you." : "Table number " + refused + " is already in use on another device in this session. Check the number on the card in front of you and choose it again. If " + refused + " is yours, ask the facilitators to free it.");
       var button = el("button", { type: "submit", class: "btn btn-primary" }, "Continue");
       var form = el("form", { class: "card gate" }, [
         el("p", { class: "kicker" }, "TIN PROPHET"),
@@ -3487,7 +3521,12 @@
         event.preventDefault();
         if (!select.value) { error.textContent = "Choose your table number."; return; }
         store.remove("seatRefused");
+        store.remove("seatFreed");
         store.set("participant", select.value);
+        // Small fixes after release 4: the next read tells the server the number was chosen here, on purpose
+        // (GET /api/me?chosen=1), which a page that only polls never says: a number the facilitators freed
+        // from this sign-in is taken again only by such a choice.
+        store.set("seatChosen", "1");
         phoneKeep.save();
         route();
       });
@@ -3498,7 +3537,9 @@
   // WP3b: a phone follows its side's turn as the team screen does: the turn clock and the step
   // clock in the top bar during a turn, the five steps on its waiting screen.
   function pollParticipant(signal) {
-    return api("GET", "/api/me", undefined, { signal: signal }).then(function (me) {
+    var chosen = !!store.get("seatChosen");
+    return api("GET", "/api/me" + (chosen ? "?chosen=1" : ""), undefined, { signal: signal }).then(function (me) {
+      if (chosen) store.remove("seatChosen");
       participant.me = me;
       var stage = shape.stage(me);
       setTopBar({ scenario: shape.scenario(me).shortTitle, side: shape.sideName(me), stage: stage, timer: isTurnStage(stage) ? shape.timer(me) : null, step: isTurnStage(stage) ? shape.step(me) : null, now: shape.now(me) });
@@ -4091,14 +4132,14 @@
           var list = [first.value()].concat(withSecond.checked ? [second.value()] : []);
           var aiSettings = { autoRelease: false, chat: chat.checked };
           submit.disabled = true;
-          api("POST", "/api/runs", {
+          api("POST", "/api/runs?pages=" + PAGES, {
             label: label.value.trim(), teams: [t1, t2], scenarios: list, condition: condition.value(), mode: "duel",
             timer: { turnMinutes: Number(minutes.value) || 26, expiry: expiry.value() }, ai: aiSettings, assistant: aiSettings,
             groupSize: Number(groupSize.value) || 8, settings: settings
           }).then(function (res) {
             navigate("console/runs/" + encodeURIComponent(res.run.id));
           }, function (err) {
-            error.textContent = err.code === "ai_unavailable" ? "The live AI provider is not available on the server, so a condition C run cannot be created. " + (err.message || "") : "Could not create the run: " + err.message + " Nothing was created.";
+            error.textContent = err.code === "client_outdated" ? err.message : err.code === "ai_unavailable" ? "The live AI provider is not available on the server, so a condition C run cannot be created. " + (err.message || "") : "Could not create the run: " + err.message + " Nothing was created.";
             submit.disabled = false;
           });
         });
@@ -4394,7 +4435,7 @@
               if (read.changed) sessionSettings[f.row.key] = read.value;
             }
           }
-          api("POST", "/api/sessions", {
+          api("POST", "/api/sessions?pages=" + PAGES, {
             scenarioId: scenarioSelect.value, condition: condition.value(), mode: mode.value(), sides: sides,
             timer: { turnMinutes: Number(minutes.value) || 26, expiry: expiry.value() },
             ai: aiSettings, assistant: aiSettings,
@@ -4403,7 +4444,7 @@
           }).then(function (session) {
             navigate("console/session/" + encodeURIComponent(session.id));
           }, function (err) {
-            error.textContent = err.code === "ai_unavailable" ? "The live AI provider is not available on the server (no key or package), so a condition C or lab-mode session cannot be created. " + (err.message || "") : "Could not create the session: " + err.message;
+            error.textContent = err.code === "client_outdated" ? err.message : err.code === "ai_unavailable" ? "The live AI provider is not available on the server (no key or package), so a condition C or lab-mode session cannot be created. " + (err.message || "") : "Could not create the session: " + err.message;
             submit.disabled = false;
           });
         });

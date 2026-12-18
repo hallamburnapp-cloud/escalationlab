@@ -127,7 +127,7 @@
       var live = s.live || { sides: {} };
       var data = Object.keys(live.sides || {}).map(function (side) {
         var v = live.sides[side] || {};
-        return [side, v.mode, v.writer ? [v.writer.label, v.writer.since, v.writer.via] : null, (v.devices || []).map(function (d) { return [d.label, d.writer, d.connected]; }), (v.seats || []).map(function (x) { return [x.seat, x.connected, x.device || null, x.refusedAt || null, !!x.consented]; }), !!v.seatBinding];
+        return [side, v.mode, v.writer ? [v.writer.label, v.writer.since, v.writer.via] : null, (v.devices || []).map(function (d) { return [d.label, d.writer, d.connected]; }), (v.seats || []).map(function (x) { return [x.seat, x.connected, x.device || null, x.refusedAt || null, !!x.consented, x.teamScreen === undefined ? null : !!x.teamScreen]; }), !!v.seatBinding];
       });
       var named = !!(s.settings && s.settings.recorder === "named");
       core.renderIfChanged(ctx, "devices", [data, s.status, named ? s.recorder || {} : null, s.stage], function (node) {
@@ -170,6 +170,9 @@
           } else row.appendChild(el("p", { class: "faint" }, "No other device has used " + name + "'s code since the server started."));
           // WP5 review fixes: the phones' table numbers. Under seat_binding each is held by the device that
           // consented for it; another device naming it is refused, and Free lets the next device take it.
+          // Small fixes after release 4 (FREE signs the phone out): Free also signs out the device that held
+          // the number (it goes back to the code box), and says so; one of the team's own screens that holds
+          // one is not signed out (only the number is freed), and the button and its question say that instead.
           var seats = v.seats || [];
           if (seats.length && !v.seatBinding) row.appendChild(el("p", { class: "faint" }, "Phones: " + seats.map(function (x) { return x.seat + (x.connected ? " (connected)" : ""); }).join(", ")));
           else if (seats.length) {
@@ -182,8 +185,8 @@
                 el("strong", { class: "mono" }, x.seat), " · " + bits.join(" · "),
                 x.refusedAt ? el("span", { class: "badge is-amber" }, " Another device asked for " + x.seat + " at " + utc(x.refusedAt)) : null,
                 x.device && s.status !== "closed" ? " " : null,
-                x.device && s.status !== "closed" ? UI.confirmButton("Free " + x.seat, "Free table number " + x.seat + " for " + name + "? The next device to use it holds it; its answers so far stay where they are. Logged as seat_released.", function () {
-                  api("POST", sessionPath(s) + "/seat", { side: side, seat: x.seat, action: "release" }).then(function () { status.textContent = name + ": " + x.seat + " freed."; core.releaseView(ctx, "devices"); core.pollNow(true); }, function (err) { status.textContent = "Not freed: " + err.message; core.releaseView(ctx, "devices"); core.pollNow(true); });
+                x.device && s.status !== "closed" ? UI.confirmButton(freeLabel(x.seat, x), freeQuestion(x.seat, name, x) + " Logged as seat_released.", function () {
+                  api("POST", sessionPath(s) + "/seat", { side: side, seat: x.seat, action: "release" }).then(function (res) { status.textContent = freedLine(name, x.seat, res); core.releaseView(ctx, "devices"); core.pollNow(true); }, function (err) { status.textContent = "Not freed: " + err.message; core.releaseView(ctx, "devices"); core.pollNow(true); });
                 }, { class: "btn-small btn-quiet" }) : null
               ]);
             })));
@@ -202,6 +205,25 @@
     // contact, Mark away (a reason from the fixed list) and Free. Counts and answered-or-not only: the server
     // sends Control no answer value (lib/windows.js windowsForControl). Only in a session that uses the
     // windows (s.windows); with the setting off the card and its heading stay hidden, as before.
+    // Small fixes after release 4 (FREE signs the phone out): the Free button's words, on the Team devices
+    // card and the Phones card alike.
+    // What Free does to the device that holds the number is the server's to say, seat by seat (x.teamScreen,
+    // lib/seats.js): false, a phone: it is signed out and the number freed; true, one of the team's own screens
+    // (it writes for the side, or is open as a team screen: release 3, main reader M1): only the number is freed
+    // and that screen stays signed in (the team never loses a screen it is using); absent, a server older
+    // than release 5 (after a rollback), whose Free frees the number and signs nobody out. The button, its
+    // question and the line after it say which; the line after it reads the server's own answer (released).
+    function freeLabel(seat, x) { return x.teamScreen === false ? "Sign out and free " + seat : "Free " + seat; }
+    function freeQuestion(seat, name, x) {
+      if (x.teamScreen === true) return "Free table number " + seat + " for " + name + "? Device " + x.device + ", which holds it, is one of " + name + "'s own screens: it stays signed in and carries on as the team's screen, and only the number is freed, for the next phone that chooses " + seat + ". A phone page open on " + seat + " in that screen's browser goes back to choosing a table number. Its answers so far stay where they are.";
+      if (x.teamScreen === false) return "Sign out the device that holds table number " + seat + " for " + name + " (device " + x.device + ") and free the number? That device goes back to the code box; the next phone that chooses " + seat + " holds it. Its answers so far stay where they are.";
+      return "Free table number " + seat + " for " + name + "? The next device to use it holds it; its answers so far stay where they are.";
+    }
+    function freedLine(name, seat, res) {
+      var r = res && res.released;
+      if (!r) return name + ": " + seat + " freed.";
+      return r.teamScreen ? name + ": " + seat + " freed; device " + r.device + " is one of the team's own screens and stays signed in." : name + ": " + seat + " freed; the device that held it is signed out.";
+    }
     var AWAY_REASONS = [["not_seen", "Not seen at the table"], ["left", "Left the room"], ["paper", "Answering on paper"], ["no_device", "Has no phone"]];
     function awayWords(reason) { var r = AWAY_REASONS.filter(function (x) { return x[0] === reason; })[0]; return r ? r[1] : reason; }
     function phones(ctx, s) {
@@ -216,7 +238,7 @@
       var tn = turn ? turn[2] : null;
       var data = Object.keys(w.sides || {}).map(function (side) {
         var v = (live.sides || {})[side] || {};
-        return [side, w.sides[side], tn, (v.seats || []).map(function (x) { return [x.seat, x.lastAt, x.connected, x.device || null, !!x.consented]; })];
+        return [side, w.sides[side], tn, (v.seats || []).map(function (x) { return [x.seat, x.lastAt, x.connected, x.device || null, !!x.consented, x.teamScreen === undefined ? null : !!x.teamScreen]; })];
       });
       core.renderIfChanged(ctx, "phones", [data, s.status, w.set, w.windows], function (node) {
         var status = core.partStatus(ctx, "phones");
@@ -253,8 +275,8 @@
               var away = UI.confirmButton("Mark away", "Mark table " + seat + " of " + name + " away? It is no longer counted as present until it answers or you mark it back. Logged as seat_away, with the reason chosen.", function () {
                 api("POST", sessionPath(s) + "/seat", { side: side, seat: seat, action: "away", reason: reason.value }).then(function () { status.textContent = name + ": " + seat + " marked away (" + awayWords(reason.value) + ")."; core.releaseView(ctx, "phones"); core.pollNow(true); }, function (err) { status.textContent = "Not marked away: " + err.message; core.releaseView(ctx, "phones"); core.pollNow(true); });
               }, { class: "btn-small btn-quiet" });
-              var free = x.device ? UI.confirmButton("Free " + seat, "Free table number " + seat + " for " + name + "? The next device to use it holds it; its answers so far stay where they are. It still counts as present until you mark it away. Logged as seat_released.", function () {
-                api("POST", sessionPath(s) + "/seat", { side: side, seat: seat, action: "release" }).then(function () { status.textContent = name + ": " + seat + " freed."; core.releaseView(ctx, "phones"); core.pollNow(true); }, function (err) { status.textContent = "Not freed: " + err.message; core.releaseView(ctx, "phones"); core.pollNow(true); });
+              var free = x.device ? UI.confirmButton(freeLabel(seat, x), freeQuestion(seat, name, x) + " It still counts as present until you mark it away. Logged as seat_released.", function () {
+                api("POST", sessionPath(s) + "/seat", { side: side, seat: seat, action: "release" }).then(function (res) { status.textContent = freedLine(name, seat, res); core.releaseView(ctx, "phones"); core.pollNow(true); }, function (err) { status.textContent = "Not freed: " + err.message; core.releaseView(ctx, "phones"); core.pollNow(true); });
               }, { class: "btn-small btn-quiet" }) : null;
               return el("li", { "data-seat": seat }, [
                 el("strong", { class: "mono" }, seat), " · not answered: " + missing.join(", ") + " · " + (x.connected ? "connected" : (x.lastAt ? "last contact " + ago(x.lastAt, live.now || null) : "not seen since the server started")) + " ",
