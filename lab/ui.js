@@ -179,6 +179,9 @@
       if ((e.key === "Escape" || e.key === "Esc") && wrap.querySelector(".confirm-text")) { e.preventDefault(); e.stopPropagation(); cancel(true); }
     });
     button.addEventListener("click", function () {
+      // Release 4 (review S4): a caller may refuse to open the question (opts.before returns false), so a
+      // form that is not ready says so at the first press, before any "cannot be changed" question.
+      if (opts.before && opts.before() === false) return;
       clear(wrap);
       var yes = el("button", { type: "button", class: "btn btn-primary btn-small" }, opts.yesLabel || "Confirm");
       var no = el("button", { type: "button", class: "btn btn-quiet btn-small" }, "Cancel");

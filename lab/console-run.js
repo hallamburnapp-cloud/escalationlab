@@ -23,7 +23,7 @@
   var MAP = {
     tabs: [["run", "Run"], ["teams", "Teams and codes"], ["system", "The system"], ["records", "Records"], ["messages", "Messages"], ["settings", "Settings"], ["export", "Export and close"]],
     tabParts: {
-      teams: ["liveStrip", "codes", "devices"],
+      teams: ["liveStrip", "codes", "devices", "phones"],
       system: ["ai", "live", "fallbacks", "adversary", "transcripts", "shifts"],
       records: ["drafts", "earlier", "adjudication", "branch", "claims", "polls", "survey", "notesNote"],
       messages: ["queue", "answered", "hotline", "inject", "notices"],
@@ -43,11 +43,11 @@
     // Each tab's cards, in order (the Run tab's follow the stage: stagePlan).
     var TAB_PARTS = MAP.tabParts;
     // The cards that move between views and tabs (the strip, the next action and "Needs you" stay put).
-    var MOVABLE = ["head", "liveStrip", "codes", "devices", "stage", "steps", "timer", "hotline", "queue", "answered", "drafts", "earlier", "polls",
+    var MOVABLE = ["head", "liveStrip", "codes", "devices", "phones", "stage", "steps", "timer", "hotline", "queue", "answered", "drafts", "earlier", "polls",
       "inject", "notices", "branch", "adjudication", "claims", "shifts", "ai", "live", "fallbacks", "adversary", "transcripts", "survey", "reveal",
       "settings", "exports", "close", "debrief", "notesNote"];
     var TITLES = {
-      head: "This session", liveStrip: "Live", codes: "Codes and links", devices: "Team devices", stage: "Stage", steps: "Steps", timer: "Timer",
+      head: "This session", liveStrip: "Live", codes: "Codes and links", devices: "Team devices", phones: "Phones", stage: "Stage", steps: "Steps", timer: "Timer",
       hotline: "Hotline", queue: "Questions and requests", drafts: "Live drafts", earlier: "Earlier turns", polls: "Confidence poll", inject: "Inject",
       notices: "Notices", branch: "Branch", adjudication: "Adjudication", claims: "Claims", shifts: "Assessment shifts", ai: "AI review",
       live: "Live system", fallbacks: "Model fallbacks", adversary: "Adversary move", transcripts: "Assistant transcripts", survey: "Survey",
@@ -75,6 +75,8 @@
       if (name === "ai" || name === "live") return s.condition === "C";
       if (name === "fallbacks") return s.condition === "C" || s.mode === "lab";
       if (name === "debrief") return !!s.debrief;
+      // Private answers on phones (stage 3): only in a session that uses them.
+      if (name === "phones") return !!s.windows;
       return true;
     }
 
@@ -122,12 +124,13 @@
       if (m && m[1] === "turn") {
         // Review fixes (R3): a lab-mode move waiting for approval is shown in place under the next action.
         var approve = lab && adversaryToApprove(s, Number(m[2]));
-        return { run: ["steps", "timer"].concat(lab && !approve ? ["adversary"] : []), inPlace: approve ? ["adversary"] : [] };
+        // Private answers on phones (stage 3): the Phones card beside the steps and the clock in a turn.
+        return { run: ["steps", "timer"].concat(s.windows ? ["phones"] : [], lab && !approve ? ["adversary"] : []), inPlace: approve ? ["adversary"] : [] };
       }
       if (m) {
         var n = Number(m[2]);
         var inPlace = lab && adversaryWaiting(s, n) ? ["adversary"] : (branchNeeded(s, n) ? ["branch"] : (!reportBackOut(s, n) ? ["adjudication"] : []));
-        var run = ["adjudication"].concat(n === 1 && core.turnNumbers(s).indexOf(2) >= 0 ? ["branch"] : [], lab ? ["adversary"] : [], ["claims"]);
+        var run = ["adjudication"].concat(n === 1 && core.turnNumbers(s).indexOf(2) >= 0 ? ["branch"] : [], lab ? ["adversary"] : [], ["claims"], s.windows ? ["phones"] : []);
         return { run: run.filter(function (p) { return inPlace.indexOf(p) < 0; }), inPlace: inPlace };
       }
       if (s.stage === "survey") return { run: ["survey", "polls"], inPlace: [] };
@@ -204,17 +207,18 @@
         // The sides whose turn the lock expiry closed without a public statement (nothing is missing for them).
         var lockedNoStatement = groupSides(s).filter(function (k) { var sub = fshape.submission(s, k, n); return !!(sub && sub.locked && !sub.statement && !sub.statementDeclined); }).map(function (k) { return fshape.sideName(s, k); });
         var decisionsIn = sides.length === 1 ? "The team's decision is in." : "Both teams' decisions are in.";
+        var phonesLine = phonesEndingAtReportBack(s, n);
         var inWords = lockedNoStatement.length ? " The clock's lock ended the turn of " + listWords(lockedNoStatement) + " with no public statement." : "";
         // Review fixes (R1): every advance is confirmed. With something missing, the confirmation says what;
         // the server's override (which names what the server finds missing) opens at once if it refuses.
         return { kind: "advance", to: next, openOverride: missing.length > 0,
           label: missing.length ? "Go to Report-back " + n + " anyway" : "Go to Report-back " + n,
           question: missing.length
-            ? "Close Turn " + n + " now? Still missing: " + missing.join("; ") + "." + outstanding(s) + " If the server agrees that something is missing, you are then asked to confirm the override."
-            : "Close Turn " + n + " and open Report-back " + n + "? " + (inWords ? decisionsIn + inWords : (sides.length === 1 ? "The team's decision and statement are in." : "Both teams' decisions and statements are in.")) + outstanding(s),
+            ? "Close Turn " + n + " now? Still missing: " + missing.join("; ") + "." + outstanding(s) + phonesLine + " If the server agrees that something is missing, you are then asked to confirm the override."
+            : "Close Turn " + n + " and open Report-back " + n + "? " + (inWords ? decisionsIn + inWords : (sides.length === 1 ? "The team's decision and statement are in." : "Both teams' decisions and statements are in.")) + outstanding(s) + phonesLine,
           yesLabel: missing.length ? "Close the turn" : null,
           // Console polish (D7): kept short, so that it stays on a phone's first screen.
-          text: missing.length ? "Still missing: " + missing.join("; ") + ". You can go anyway: you confirm twice, and the override is recorded." : (inWords ? decisionsIn + inWords : (sides.length === 1 ? "The team has committed its decision and its public statement." : "Both teams have committed their decision and their public statement.")) };
+          text: (missing.length ? "Still missing: " + missing.join("; ") + ". You can go anyway: you confirm twice, and the override is recorded." : (inWords ? decisionsIn + inWords : (sides.length === 1 ? "The team has committed its decision and its public statement." : "Both teams have committed their decision and their public statement."))) + phonesLine };
       }
       if (m) {
         var t = Number(m[2]);
@@ -317,7 +321,9 @@
       if (s.status !== "closed" && s.settings && s.settings["ai.fallbacks"] === "default" && s.providerNow && s.providerNow.fallbacks === "default" && provider !== "local") out.push({ key: "fb", text: "The refusal fallback is on: another model may answer a call the configured model declines.", button: "Settings", part: "settings" });
       // Small items (S1): in a rehearsal the phones use the server's stand-in, so nothing waits for Control
       // (needsNotes says so, uncounted); in any other session the line stays as it was.
-      if (s.consentStatus && !s.consentStatus.present && !s.consentStatus.standIn && s.status !== "closed") out.push({ key: "cs", text: "No consent text is configured on the lab server: participants cannot record consent.", button: "Stage", part: "stage" });
+      // Private answers on phones (stage 3, PLAY-10): in a session that uses them, the line says what it
+      // stops (the rehearsal stand-in still counts as consent, so a rehearsal has no such line).
+      if (s.consentStatus && !s.consentStatus.present && !s.consentStatus.standIn && s.status !== "closed") out.push({ key: "cs", text: s.windows ? "Phones cannot answer: no consent text is loaded. No phone can record consent, so no one can answer the private questions on their phone." : "No consent text is configured on the lab server: participants cannot record consent.", button: "Stage", part: "stage" });
       return out;
     }
 
@@ -681,6 +687,8 @@
       var playing = core.isTurnStage(s.stage);
       bits.push(live.mode === "any" ? "any device writes" : (w ? "writing device " + w.label + (w.connected ? "" : " (not in contact)")
         : (playing ? "no writing device" : (devices ? plural(devices, "device") + " signed in; the first to write takes the writing slot" : "no device signed in"))));
+      // Release 4 (main screen first, A8): the side's Recorder, under the setting recorder named.
+      if (s.settings && s.settings.recorder === "named") { var rec = (s.recorder || {})[side]; bits.push(rec && rec.seat ? "Recorder " + rec.seat : "no recorder named"); }
       var q = live.queues || {};
       var waiting = (q.hotlineHeld || 0) + (q.requests || 0) + (q.clarifications || 0);
       bits.push(waiting ? waiting + " waiting for you" : "nothing waiting");
@@ -786,6 +794,23 @@
     }
 
     // ---------------------------------------------------------------- the next action
+
+    // Fix S4 (17 December 2026): the phones' questions that going to the report-back ends (the server marks
+    // them), while some tables present have not answered them; "" otherwise. Counts only, never a value.
+    function phonesEndingAtReportBack(s, n) {
+      var w = s.windows;
+      if (!w) return "";
+      var parts = [];
+      Object.keys(w.sides || {}).forEach(function (side) {
+        var t = ((w.sides[side] || {}).turns || {})[String(n)];
+        if (!t) return;
+        (w.windows || []).forEach(function (id) {
+          var c = (t.windows || {})[id] || {};
+          if (c.endsAtReportBack && c.open && !c.expired && (c.answered || 0) < (c.present || 0)) parts.push(id + " open for " + fshape.sideName(s, side) + ", " + (c.answered || 0) + " of " + (c.present || 0) + " answered");
+        });
+      });
+      return parts.length ? " Phones: " + parts.join("; ") + ". Going to the report-back closes " + (parts.length > 1 ? "them" : "it") + "." : "";
+    }
 
     function nextAction(ctx, s) {
       var R = ctx.run;

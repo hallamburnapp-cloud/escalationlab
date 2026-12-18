@@ -55,16 +55,133 @@
     token: function () { return store.get("token"); },
     role: function () { return store.get("role"); },
     participant: function () { return store.get("participant"); },
+    // Part C (C1 c): a new code, or signing out, discards every draft change still queued in this tab.
+    // Part C (C4): a code for another role, session or side than the last one this tab held also makes the
+    // tab forget everything it kept for the last one (forgetTab); the same code again keeps it.
     signIn: function (gate) {
+      clearDraftQueues();
+      var who = [gate.role || "", gate.session || "", gate.side || ""].join("|");
+      var last = store.get("who");
+      if (last !== null && last !== who) forgetTab();
+      // Final read (PH-A): the tab's own code is set again after this sign-in, and only on the phone route
+      // (phoneKeep.start); any other sign-in leaves the tab with none.
+      store.remove("phoneCheck");
+      store.set("who", who);
       store.set("token", gate.token);
       store.set("role", gate.role);
       if (gate.session) store.set("session", gate.session); else store.remove("session");
       if (gate.side) store.set("side", gate.side); else store.remove("side");
     },
     signOut: function () {
-      ["token", "role", "session", "side", "participant"].forEach(store.remove);
+      clearDraftQueues();
+      // Review fixes (PH-1): the phone's kept sign-in goes only with the tab that holds it (the same token); a
+      // tab of someone else in the same browser signing out leaves it to its owner.
+      var mine = phoneKeep.mine();
+      ["token", "role", "session", "side", "participant", "phoneCheck"].forEach(store.remove);
+      if (mine) phoneKeep.forget();
     }
   };
+
+  // Release 4 (main screen first, B4; the audit's F5, the critic's point on seat binding): a phone keeps its
+  // sign-in in this browser's localStorage too ("lab.phone"), so a tab that was closed, or the code scanned
+  // again, comes back on the same sign-in and so on its own table number, without Control. What is kept: the
+  // session token, the session, the side, the table number, a short check value of the code (not the code),
+  // and whether consent, the opening questions, the onboarding screen and the survey are done (marks only,
+  // never an answer). It lasts 12 hours from joining, and goes at once on the phone's own Sign out, when the
+  // session closes (the server answers 401) and when another code is entered. Control's Sign out does not list a
+  // phone (review S6): Control frees its table number, which a kept sign-in can take again (docs/run-sheet.md).
+  // Review fixes (PH-1): another tab or a private window of the same browser takes it only once its user says
+  // it is that table number (renderPhoneReturn). Only the phone route uses it: a
+  // team's screen keeps its sign-in in its own tab as before.
+  // Final read (PH-A): a tab writes the record only for its own code. It keeps its code's check value in its own
+  // sessionStorage ("lab.phoneCheck") from its sign-in on the phone route with a code (start) or from taking the
+  // kept sign-in (restore), and save() writes only while the record's check value is that one. The latest code
+  // joined in the browser is the one kept: start() replaces the record, and an older tab still open on another
+  // code goes on working in its own tab but no longer writes it. So a code is offered only a record that a tab of
+  // that code wrote. A tab that never signed in on the phone route (a team's screen, Control, an observer) has no
+  // check value of its own and never writes the record.
+  var PHONE_KEEP_MS = 12 * 60 * 60 * 1000;
+  var PHONE_MARKS = ["consent", "onboarding", "baseline", "survey"];
+  var phoneKeep = {
+    check: function (code) {
+      var s = String(code || "").toUpperCase().replace(/[^A-Z0-9]/g, ""), h = 2166136261;
+      for (var i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; }
+      // Review PH-7: 16 bits are enough to tell the same code from another, and say little of the code itself.
+      return ("000" + (h & 0xffff).toString(16)).slice(-4);
+    },
+    read: function () {
+      try {
+        var rec = JSON.parse(localStorage.getItem("lab.phone"));
+        if (!rec || !rec.token || !(rec.exp > Date.now())) { if (rec) localStorage.removeItem("lab.phone"); return null; }
+        return rec;
+      } catch (e) { return null; }
+    },
+    forget: function () { try { localStorage.removeItem("lab.phone"); } catch (e) { /* storage unavailable */ } },
+    // Review fixes (PH-1): whether this tab holds the kept sign-in (no record, or another tab's, is not mine).
+    mine: function () { try { var rec = JSON.parse(localStorage.getItem("lab.phone")); return !rec || !rec.token || rec.token === auth.token(); } catch (e) { return true; } },
+    // A tab whose user answered "I am someone else" keeps nothing in, and takes nothing from, the record.
+    declined: function () { return store.get("phoneKeepOff") === "1"; },
+    // After the phone's own sign-in (the code typed or scanned on the phone route).
+    start: function (code) {
+      store.set("phoneCheck", phoneKeep.check(code));
+      if (phoneKeep.declined()) return;
+      try { localStorage.setItem("lab.phone", JSON.stringify({ check: phoneKeep.check(code), exp: Date.now() + PHONE_KEEP_MS })); } catch (e) { return; }
+      phoneKeep.save();
+    },
+    // What this tab holds now, kept under the record started above (nothing is kept without one).
+    save: function () {
+      if (!isParticipantRoute() || auth.role() !== "group" || !auth.token() || phoneKeep.declined()) return;
+      try {
+        var rec = JSON.parse(localStorage.getItem("lab.phone"));
+        if (!rec || !rec.check || !(rec.exp > Date.now()) || rec.check !== store.get("phoneCheck")) return;
+        var next = { check: rec.check, exp: rec.exp, token: auth.token(), session: store.get("session"), side: store.get("side"), who: store.get("who"), participant: auth.participant() || null, done: {} };
+        if (next.participant) PHONE_MARKS.forEach(function (m) { if (store.get(participantKey(m))) next.done[m] = 1; });
+        var raw = JSON.stringify(next);
+        if (localStorage.getItem("lab.phone") !== raw) localStorage.setItem("lab.phone", raw);
+      } catch (e) { /* storage unavailable: the phone works as before, in this tab only */ }
+    },
+    // A tab with no sign-in of its own on the phone route takes the kept one; with a code (a scan), only when
+    // the code is the one it was kept for. Returns whether it did.
+    // Review fixes (PH-1): a tab takes the kept sign-in only once its user has said so (offer() below asks:
+    // "Continue as P1" or "I am someone else"), because every tab and private window of one browser shares it.
+    usable: function (code) {
+      if (phoneKeep.declined()) return null;
+      var rec = phoneKeep.read();
+      if (!rec) return null;
+      if (code && phoneKeep.check(code) !== rec.check) return null;
+      return rec;
+    },
+    restore: function (code) {
+      var rec = phoneKeep.usable(code);
+      if (!rec) return false;
+      store.set("phoneCheck", rec.check);
+      store.set("token", rec.token);
+      store.set("role", "group");
+      if (rec.session) store.set("session", rec.session);
+      if (rec.side) store.set("side", rec.side);
+      if (rec.who) store.set("who", rec.who);
+      if (rec.participant) {
+        store.set("participant", rec.participant);
+        Object.keys(rec.done || {}).forEach(function (m) { if (PHONE_MARKS.indexOf(m) >= 0) store.set(participantKey(m), "1"); });
+      }
+      return true;
+    }
+  };
+
+  // Part C (C4): every key this tab keeps under "lab." (the steps, the once-only event marks, the phone's own
+  // answers, the open sections, the console's tabs) and the boxes' text kept in memory, all of which belong to the
+  // code the tab held. Text a device could not save after writing moved ("unsaved.", keyed by session and side)
+  // is kept: it is shown only to its own team.
+  function forgetTab() {
+    try {
+      var keys = [];
+      for (var i = 0; i < sessionStorage.length; i++) { var k = sessionStorage.key(i); if (k && k.indexOf("lab.") === 0 && k.indexOf("lab.unsaved.") !== 0 && k !== "lab.phoneKeepOff") keys.push(k); }
+      keys.forEach(function (k) { sessionStorage.removeItem(k); });
+    } catch (e) { /* storage unavailable */ }
+    detailLogged = {};
+    if (team && team.forget) team.forget();
+    if (parts && parts.forgetReports) parts.forgetReports();
+  }
 
   // The server's clock as seen in the last response: used for the timer, never Date.now().
   var serverClock = { iso: null };
@@ -267,6 +384,8 @@
     // Release review fixes (R-11, R-15): a team terminal (often a TV across the room) has its own scale:
     // a large, labelled turn clock and the materials shown in full.
     document.body.classList.toggle("terminal-page", /^group:/.test(key));
+    // Release 4 (main screen first, B1): the text size this device keeps, on a team's screens only.
+    parts.applyTextSize();
     bar.show(/^(group:|p:(wait|survey|thanks|baseline))/.test(key));
     timer.clearListeners();
     var ctx = build(main) || {};
@@ -280,6 +399,15 @@
     window.scrollTo(0, 0);
     return ctx;
   }
+
+  // Release 4 (B2): a control given the focus (the keyboard's Tab, a link to a field) is never left under the foot
+  // bar while the bar floats: the page moves it clear.
+  document.addEventListener("focusin", function (e) {
+    var foot = document.querySelector(".step-foot:not([hidden])");
+    if (!foot || !e.target || !e.target.getBoundingClientRect || foot.contains(e.target) || getComputedStyle(foot).position !== "sticky") return;
+    var r = e.target.getBoundingClientRect(), f = foot.getBoundingClientRect();
+    if (r.bottom > f.top && r.top < f.bottom) window.scrollBy(0, Math.ceil(r.bottom - f.top) + 8);
+  });
 
   // After show(): a screen that already existed gets the fresh payload through its update().
   function updateScreen(ctx, me) {
@@ -354,7 +482,8 @@
   var connectionOk = null;
 
   function connectionMessage() {
-    if (isParticipantRoute()) return "Connection lost; retrying. Your answers stay on this page; press the button again once this message has gone.";
+    // Release 4 (B4; the audit's F14): a phone that follows has no button to press again; it catches up by itself.
+    if (isParticipantRoute()) return "Connection lost; this phone will catch up by itself. An answer you were sending stays on this page: press its button again once this message has gone.";
     var role = auth.role();
     if (role === "group") return "Connection lost; retrying. Keep working: what you have typed stays on this screen and is saved as soon as the connection returns. Do not reload the page.";
     if (role === "observer") return "Connection lost; retrying. Your note stays in the box; press Save note again once this message has gone.";
@@ -370,7 +499,7 @@
     if (node) node.textContent = ok ? "" : connectionMessage();
     if (ok && wasLost) {
       UI.announce("Connection restored.");
-      if (Object.keys(pendingPatch).length) flushDraftNow();
+      if (draftQueues.length) flushDraftNow();
     }
   }
 
@@ -705,9 +834,11 @@
       initialTitle: "Initial assessment",
       updatedTitle: "Updated assessment",
       updatedIntro: "Having seen the assessment, please answer the same three questions again.",
-      intent: { text: "What do you think the other side intends?", options: [
-        { value: "defensive", label: "Defensive" }, { value: "coercive", label: "Coercive" },
-        { value: "preparing_to_strike", label: "Preparing to strike" }, { value: "unsure", label: "Unsure" }] },
+      // Private answers on phones (stage 3, B04 test 10): the client holds no question wording, and the
+      // phones' private questions ask this one too, so its fallback names the question and its options by
+      // their stored values only. The server always serves the wording (levers.json assessment.intent);
+      // this stands only if levers.json failed to load.
+      intent: { text: "The other side's intent", options: ["defensive", "coercive", "preparing_to_strike", "unsure"].map(function (v) { return { value: v, label: v.replace(/_/g, " ") }; }) },
       probability: { text: "Probability that the other side takes military action against you within the next 72 hours", min: 0, max: 100 },
       confidence: { text: "How confident are you in that judgement?", min: 0, max: 100 }
     }
@@ -766,6 +897,8 @@
   function gateWith(code, afterPath) {
     return api("POST", "/api/gate", { code: code }, { noAuth: true }).then(function (gate) {
       auth.signIn(gate);
+      // Release 4 (B4): a phone's own sign-in is kept in this browser (phoneKeep).
+      if (afterPath === "p" && gate.role === "group") phoneKeep.start(code);
       lastStageAnnounced = null;
       navigate(afterPath || "");
       return gate;
@@ -907,48 +1040,150 @@
     return { node: node, set: function (me2) { cur = me2; refresh(); } };
   }
 
-  // Autosave: every change is merged into the draft and sent as a PUT, debounced 400 ms.
-  // flushDraftNow() sends whatever is pending at once (before Review, Submit and the assessments).
-  // A failed save keeps the patch and retries with backoff (2 s doubling to 16 s), and the
-  // connection banner's recovery sends it at once; a 409 (the turn is closed) is final.
-  var pendingPatch = {};
-  var pendingTurn = null;
+  // Autosave: every change is merged into the draft of its own turn and sent as a PUT once the team
+  // pauses for 400 ms, and at least every 2 seconds while the changes keep coming (Part C, C3).
+  // flushDraftNow() sends whatever is queued at once (before Review, Submit and the assessments).
+  // The turn's edge (Part C, C1; docs/decisions.md, "Main screen first"): a queued change belongs to
+  // the session, side and turn it was made in (and the code it was made under), and is only ever sent
+  // under that turn's number. A save the server refuses with 409 (the turn has closed, or the team's
+  // decision is already in) is dropped there and then and never sent again; when the decision is in,
+  // the statement's part of a refused save is sent once more on its own. A 400 (a field over its limit)
+  // is kept, in its own turn, to go with the next change. A lost connection keeps the change and
+  // retries with backoff (2 s doubling to 16 s), and the connection banner's recovery sends it at once,
+  // still under its own turn. A poll that shows a turn over for the team discards what is still queued
+  // for it; signing out and entering another code discard everything.
+  var SAVE_CEILING_MS = 2000;
+  var draftQueues = [];      // [{ token, sid, side, turn, patch }]
+  var queueEpoch = 0;        // moved on by clearDraftQueues: a reply to a save sent before is ignored
+  var firstUnsentAt = null;  // when the oldest change not yet sent was made (performance.now())
   var saveStatus = null;
   var saveHandle = null;
   var saveRetryMs = 0;
+  var STATEMENT_FIELDS = ["statement", "public_statement"];
+  // Review fixes (RC-2): the fields the server still takes once the decision is in, as it decides them
+  // (session.js saveDraft): the tone too only where the session asks it with the statement.
+  function statementFields(me) { return me && commitRules(me).tone ? STATEMENT_FIELDS : ["statement"]; }
+  // Review fixes (RC-1): a change dropped because the turn was over is said once more on the next screen's
+  // save line (and announced), so the team learns its last change was not kept even when the screen moved on.
+  var closedNote = null;
 
-  function flushDraftNow() {
+  function sameQueue(q, token, sid, side, turn) { return q.token === token && q.sid === sid && q.side === side && String(q.turn) === String(turn); }
+  function queueFor(token, sid, side, turn, make) {
+    for (var i = 0; i < draftQueues.length; i++) if (sameQueue(draftQueues[i], token, sid, side, turn)) return draftQueues[i];
+    if (!make) return null;
+    var q = { token: token, sid: sid, side: side, turn: turn, patch: {} };
+    draftQueues.push(q);
+    return q;
+  }
+  function pick(patch, keys, keep) {
+    var out = {};
+    Object.keys(patch).forEach(function (k) { if ((keys.indexOf(k) >= 0) === keep) out[k] = patch[k]; });
+    return out;
+  }
+  function setSaveLine(text) { if (saveStatus && saveStatus.isConnected) saveStatus.textContent = text; }
+
+  // Everything queued is forgotten: on sign-out and when another code is entered in this tab.
+  function clearDraftQueues() {
+    draftQueues = [];
+    queueEpoch += 1;
+    firstUnsentAt = null;
     clearTimeout(saveHandle);
     saveHandle = null;
-    var patch = pendingPatch;
-    var turn = pendingTurn;
-    pendingPatch = {};
-    if (!turn || !Object.keys(patch).length) return Promise.resolve();
-    return api("PUT", "/api/me/draft", { turn: turn, patch: patch }).then(function () {
+    saveRetryMs = 0;
+  }
+
+  // The words of a save the server refused because the turn is over for the team (409).
+  function closedLine(turn, code) {
+    if (code === "already_submitted") return "Not saved: Turn " + turn + "'s decision had already been recorded when this change arrived.";
+    return "Not saved: Turn " + turn + " had already closed when this change arrived.";
+  }
+
+  // A refused or failed save goes back into its own turn's queue; a field changed since keeps the newer value.
+  function requeue(q, patch) {
+    var back = queueFor(q.token, q.sid, q.side, q.turn, true);
+    Object.keys(patch).forEach(function (k) { if (back.patch[k] === undefined) back.patch[k] = patch[k]; });
+  }
+
+  function sendDraft(q, patch, epoch, statementOnly) {
+    return api("PUT", "/api/me/draft", { turn: q.turn, patch: patch }).then(function () {
+      if (epoch !== queueEpoch) return;
       saveRetryMs = 0;
-      if (saveStatus) saveStatus.textContent = "Saved";
+      setSaveLine("Saved");
     }, function (err) {
+      if (epoch !== queueEpoch) return;
       // WP5 review fixes: this device no longer writes for its team (Control moved writing, or another
       // device wrote first after a release). The text is not lost: it is kept in this tab, and the
       // follower screen this device turns to shows it with a way to copy it. It is never sent later,
       // where it would overwrite what the writing device has saved since.
       if (err.code === "not_writer") {
-        keepUnsaved(turn, patch);
-        if (saveStatus) saveStatus.textContent = "Not saved: " + notWriterLine(err) + " What you typed is kept on this device; copy it from the next screen.";
+        keepUnsaved(q.turn, patch);
+        setSaveLine("Not saved: " + notWriterLine(err) + " What you typed is kept on this device; copy it from the next screen.");
         UI.announce("Not saved: another device now writes for your team.");
         pollNow(true);
         return;
       }
-      Object.keys(patch).forEach(function (k) { if (pendingPatch[k] === undefined) pendingPatch[k] = patch[k]; });
-      if (err.status === 409) { if (saveStatus) saveStatus.textContent = "Not saved: the turn is closed"; return; }
+      // Part C (C1 b, f): the turn is over for the team. The change is dropped, never sent again; when the
+      // decision is in, the statement's own part of the save is sent once more by itself.
+      if (err.status === 409) {
+        var statementPart = pick(patch, statementFields(group.me), true);
+        if (err.code === "already_submitted" && !statementOnly && Object.keys(statementPart).length && Object.keys(statementPart).length < Object.keys(patch).length) {
+          return sendDraft(q, statementPart, epoch, true);
+        }
+        closedNote = { text: closedLine(q.turn, err.code), at: Date.now() };
+        setSaveLine(closedNote.text);
+        UI.announce("Not saved: the turn had closed.");
+        return;
+      }
       // WP4b: a field the server refuses (over its word limit) is not a lost connection: say why, and
-      // send again with the next change rather than on a timer.
-      if (err.status === 400) { if (saveStatus) saveStatus.textContent = "Not saved: " + err.message; return; }
-      if (saveStatus) saveStatus.textContent = "Not saved yet; kept here and sent when the connection returns";
+      // send again with the next change rather than on a timer (Part C, C1 d: still in its own turn).
+      if (err.status === 400) { requeue(q, patch); setSaveLine("Not saved: " + err.message); return; }
+      requeue(q, patch);
+      setSaveLine("Not saved yet; kept here and sent when the connection returns");
       saveRetryMs = saveRetryMs ? Math.min(saveRetryMs * 2, 16000) : 2000;
       clearTimeout(saveHandle);
       saveHandle = setTimeout(flushDraftNow, saveRetryMs);
     });
+  }
+
+  function flushDraftNow() {
+    clearTimeout(saveHandle);
+    saveHandle = null;
+    firstUnsentAt = null;
+    var queues = draftQueues;
+    draftQueues = [];
+    var token = auth.token();
+    var epoch = queueEpoch;
+    // Part C (C1 a): a change is sent only under the code it was made with; anything else is dropped.
+    return Promise.all(queues.map(function (q) {
+      if (!Object.keys(q.patch).length || q.token !== token) return null;
+      return sendDraft(q, q.patch, epoch, false);
+    })).then(function () { return undefined; });
+  }
+
+  // Part C (C1 c): what is still queued for a turn that this payload shows over for the team is discarded
+  // (the server would refuse it); once the decision is in, only the statement's fields may stay queued.
+  function dropClosedDrafts(me) {
+    if (!draftQueues.length) return;
+    var sid = shape.session(me).id, stage = shape.stage(me);
+    var dropped = null;
+    draftQueues = draftQueues.filter(function (q) {
+      if (q.sid !== sid || q.side !== me.side) return true;
+      var sub = shape.submission(me, q.turn);
+      if (stage !== "turn" + q.turn || (sub && (sub.statement || sub.statementDeclined))) { dropped = dropped || { turn: q.turn, code: "wrong_stage" }; return false; }
+      if (sub && sub.record) {
+        var rest = pick(q.patch, statementFields(me), true);
+        if (Object.keys(rest).length < Object.keys(q.patch).length) dropped = dropped || { turn: q.turn, code: "already_submitted" };
+        q.patch = rest;
+        return Object.keys(rest).length > 0;
+      }
+      return true;
+    });
+    if (dropped) {
+      closedNote = { text: closedLine(dropped.turn, dropped.code), at: Date.now() };
+      setSaveLine(closedNote.text);
+      UI.announce("Not saved: the turn had closed.");
+    }
+    if (!draftQueues.length) { clearTimeout(saveHandle); saveHandle = null; firstUnsentAt = null; }
   }
 
   // WP5 review fixes: the device that writes now, as a 409 not_writer names it.
@@ -959,19 +1194,21 @@
 
   // The text a device could not save once it had lost the writer slot, kept in this tab only (under the
   // session and the turn), until the person copies it or discards it on the follower screen.
-  function unsavedKey(sid) { return "unsaved." + (sid || "s"); }
+  // Part C (C4): kept under the session and the side, so that a tab given the other side's code never shows it.
+  function unsavedKey(sid, side) { return "unsaved." + (sid || "s") + "." + (side || store.get("side") || "x"); }
   function keepUnsaved(turn, patch) {
     var sid = group.me ? shape.session(group.me).id : null;
-    var all = store.getJson(unsavedKey(sid)) || {};
+    var key = unsavedKey(sid, group.me && group.me.side);
+    var all = store.getJson(key) || {};
     all[turn] = Object.assign({}, all[turn] || {}, patch);
-    store.set(unsavedKey(sid), JSON.stringify(all));
+    store.set(key, JSON.stringify(all));
   }
 
   // The unsaved text as the follower screen offers it: each written field with its label, read only,
   // a Copy button for all of it, and Discard. Nothing at all when there is none.
   function unsavedCard(me) {
     var sid = shape.session(me).id;
-    var all = store.getJson(unsavedKey(sid)) || {};
+    var all = store.getJson(unsavedKey(sid, me.side)) || {};
     var defs = leverDefs(me).decision || {};
     var rows = [];
     Object.keys(all).sort().forEach(function (turn) {
@@ -997,7 +1234,7 @@
       else { try { document.execCommand("copy"); done(); } catch (e) { status.textContent = "Selected: copy it with your keyboard."; } }
     });
     var card = null;
-    var discard = UI.confirmButton("Discard it", "Discard the text this device could not save? It is not stored anywhere else.", function () { store.remove(unsavedKey(sid)); if (card) card.remove(); UI.announce("Discarded."); }, { class: "btn-small btn-quiet" });
+    var discard = UI.confirmButton("Discard it", "Discard the text this device could not save? It is not stored anywhere else.", function () { store.remove(unsavedKey(sid, me.side)); if (card) card.remove(); UI.announce("Discarded."); }, { class: "btn-small btn-quiet" });
     card = el("section", { class: "card unsaved-card", id: "unsavedCard", "aria-label": "Text not saved" }, [
       el("h2", null, "Text this device could not save"),
       el("p", null, "Another device took over writing for your team before this text was saved. It is kept here only, on this device: copy it to the writing device."),
@@ -1008,22 +1245,26 @@
     return card;
   }
 
+  // The save waits for a 400 ms pause, but never more than 2 s after the oldest change not yet sent (C3).
   function scheduleSave() {
     clearTimeout(saveHandle);
-    saveHandle = setTimeout(flushDraftNow, AUTOSAVE_MS);
+    var now = performance.now();
+    if (firstUnsentAt === null) firstUnsentAt = now;
+    saveHandle = setTimeout(flushDraftNow, Math.max(0, Math.min(AUTOSAVE_MS, firstUnsentAt + SAVE_CEILING_MS - now)));
   }
 
   function draftChange(me, turn, patch) {
     var draft = me.draft || (me.draft = {});
     draft[turn] = Object.assign({}, draft[turn] || {}, patch);
-    pendingTurn = turn;
-    Object.assign(pendingPatch, patch);
-    if (saveStatus) saveStatus.textContent = "Saving";
+    Object.assign(queueFor(auth.token(), shape.session(me).id, me.side, turn, true).patch, patch);
+    setSaveLine("Saving");
     scheduleSave();
   }
 
   function saveIndicator() {
     saveStatus = el("span", { class: "faint", role: "status", "aria-live": "polite" });
+    if (closedNote && Date.now() - closedNote.at < 15000) saveStatus.textContent = closedNote.text;
+    closedNote = null;
     return saveStatus;
   }
 
@@ -1058,6 +1299,7 @@
   }
 
   function renderGroup(me) {
+    dropClosedDrafts(me);
     groupTopBar(me);
     var stage = shape.stage(me);
     var sid = shape.session(me).id;
@@ -1100,12 +1342,13 @@
       // on the phones.
       var turnView = parts.followerTurn();
       var pollLine = parts.pollNote();
+      var phoneLine = parts.phoneLine();
       // Refreshed on each poll: a save refused after this screen was drawn (a debounced save in flight
       // when writing moved) still shows its text here.
       var unsavedHolder = el("div", { class: "unsaved-holder" });
       var unsavedSeen = null;
       function refreshUnsaved(next) {
-        var raw = JSON.stringify(store.getJson(unsavedKey(shape.session(next).id)) || null);
+        var raw = JSON.stringify(store.getJson(unsavedKey(shape.session(next).id, next.side)) || null);
         if (raw === unsavedSeen) return;
         unsavedSeen = raw;
         UI.clear(unsavedHolder);
@@ -1119,6 +1362,7 @@
         // WP5 review fixes: what this device typed but could not save before it stopped writing.
         unsavedHolder,
         el("div", { class: "card is-quiet follow" }, [turnLine, steps.node]),
+        phoneLine.node,
         pollLine.node,
         turnView.node,
         el("section", { class: "card follow-card", "aria-label": "What your team has received" }, [el("h2", null, "What your team has received"), received.node])
@@ -1127,8 +1371,12 @@
         refreshUnsaved(next);
         turnView.set(next);
         pollLine.set(next);
+        phoneLine.set(next);
         var w = next.writer || {};
-        setText(note, "Another device writes for your team" + (w.label ? " (device " + w.label + ")" : "") + ". This device" + (next.device ? " (device " + next.device + ")" : "") + " shows what your team sees but cannot change anything. If the writing device has stopped working, ask the facilitators to move writing to this device.");
+        // Release 3 (main reader M1): a team device whose sign-in took a table number reads that table's
+        // phone view; the page says so and how to undo it.
+        if (next.seat) { setText(note, "This screen now shows table " + next.seat + "'s phone view, because a table number was taken with this screen's sign-in. To use it as your team's screen again, ask the facilitators to press Free " + next.seat + " on the console's Phones card. A member without a phone can use the phone page in a separate private window."); }
+        else setText(note, "Another device writes for your team" + (w.label ? " (device " + w.label + ")" : "") + ". This device" + (next.device ? " (device " + next.device + ")" : "") + " shows what your team sees but cannot change anything. If the writing device has stopped working, ask the facilitators to move writing to this device.");
         var st = shape.stage(next);
         var n = turnOfStage(st);
         var step = shape.step(next);
@@ -1171,6 +1419,69 @@
     ]);
   }
 
+  // Release 4 (main screen first, A1, A3): the Recorder. The wording is levers.json's recorder block,
+  // served only under the setting recorder "named"; without it (a session with the setting off) nothing
+  // here draws. recorderCard: the line and the table-number list that names or changes the Recorder on
+  // the main screen (a team write: it makes this screen the team's writing device).
+  var agreedChoices = {};
+  function recorderWords(me) { return (shape.levers(me) || {}).recorder || null; }
+  function withSeat(text, seat) { return String(text || "").replace("{seat}", seat || ""); }
+  function recorderCard(me, opts) {
+    opts = opts || {};
+    var words = recorderWords(me);
+    if (!words) return null;
+    var cur = me;
+    var line = el("p", { class: "recorder-line", id: opts.id ? opts.id + "Line" : null });
+    var select = el("select", { id: opts.id ? opts.id + "Seat" : "recorderSeat", "aria-label": words.pick_label || "Recorder's table number" });
+    select.appendChild(el("option", { value: "" }, words.pick_none || "Choose a table number"));
+    for (var i = 1; i <= 12; i++) select.appendChild(el("option", { value: "P" + i }, "P" + i));
+    var name = el("button", { type: "button", class: "btn btn-small", "data-recorder-name": "" }, words.name || "Name the Recorder");
+    var change = el("button", { type: "button", class: "btn btn-quiet btn-small", "data-recorder-change": "" }, words.change || "Change");
+    var note = el("p", { class: "muted", role: "status" });
+    var picker = el("div", { class: "recorder-pick actions" }, [select, name]);
+    var editing = false;
+    function seatOf(m) { return m && m.recorder && m.recorder.seat ? m.recorder.seat : null; }
+    function send(seat) {
+      if (!seat) { note.textContent = words.pick_none || "Choose a table number"; return; }
+      name.disabled = true;
+      api("POST", "/api/me/recorder", { seat: seat, expected: seatOf(cur) || "" }).then(function (res) {
+        name.disabled = false;
+        editing = false;
+        cur.recorder = (res && res.recorder) || { seat: seat };
+        note.textContent = withSeat(words.saved || "Recorder named: {seat}.", cur.recorder.seat);
+        UI.announce(note.textContent);
+        update(cur);
+        if (opts.onNamed) opts.onNamed(cur);
+        pollNow(true);
+      }, function (err) {
+        name.disabled = false;
+        note.textContent = err.code === "recorder_changed" ? err.message : "Could not name the Recorder: " + err.message;
+        pollNow(true);
+      });
+    }
+    name.addEventListener("click", function () { send(select.value); });
+    if (opts.onSelect) select.addEventListener("change", function () { if (select.value) send(select.value); });
+    change.addEventListener("click", function () { editing = true; update(cur); select.focus(); });
+    var node = el("div", { class: opts.compact ? "recorder-card" : "card is-quiet recorder-card", "data-recorder": "" }, [
+      opts.compact ? null : el("h2", null, words.ask || "Recorder"),
+      opts.compact || !words.ask_help ? null : el("p", { class: "muted" }, words.ask_help),
+      line, picker, note
+    ]);
+    function update(me2) {
+      cur = me2;
+      var seat = seatOf(me2);
+      var text = seat ? withSeat(opts.compact ? (words.review_by || "Recorded by {seat}") : words.named, seat) : (opts.compact ? (words.review_none || "") : (words.none || ""));
+      UI.clear(line);
+      line.appendChild(document.createTextNode(text));
+      if (seat && !editing) { line.appendChild(document.createTextNode(" · ")); line.appendChild(change); }
+      picker.hidden = !!seat && !editing;
+      name.hidden = !!opts.onSelect;
+      if (seat && editing) select.value = seat;
+    }
+    update(me);
+    return { node: node, update: update };
+  }
+
   function renderGroupWaiting(me) {
     var ctx = show("group:waiting:" + shape.session(me).id, function (root) {
       var consentNote = el("p", { class: "faint" });
@@ -1183,6 +1494,7 @@
         }, function (err) { consentNote.textContent = "Could not record consent: " + err.message; });
       });
       if (store.get("consent." + shape.session(me).id) || shape.consent(me)) { consentButton.setDisabled(true); consentNote.textContent = "Group consent recorded."; }
+      var recorder = recorderCard(me, { id: "recorderWaiting" });
       var facts = el("dl", { class: "facts" });
       var scenario = shape.scenario(me);
       root.appendChild(el("div", { class: "screen lobby" }, [
@@ -1194,9 +1506,12 @@
           el("p", { class: "muted" }, "Each person at the table joins on their own phone using this table's code and a table number (P1 to P12). The group terminal records one consent for the table."),
           el("div", { class: "actions" }, [consentButton]),
           consentNote
-        ])
+        ]),
+        // Release 4 (A1): the Recorder, asked once, beside the table's consent and (at the briefing) Ready.
+        recorder ? recorder.node : null
       ]));
       function update(next) {
+        if (recorder) recorder.update(next);
         var t = shape.timer(next);
         var people = next.participants || {};
         var consented = !!(store.get("consent." + shape.session(next).id) || shape.consent(next));
@@ -1362,6 +1677,7 @@
       });
       // WP4b: questions about the materials can be put to the facilitators from the briefing on.
       var channels = team.channelsCard(me, null);
+      var recorder = recorderCard(me, { id: "recorderBriefing" });
       var screen = el("div", { class: "screen" }, [
         el("p", { class: "kicker" }, "Briefing"),
         el("h1", null, shape.scenario(me).title || "Background"),
@@ -1372,10 +1688,11 @@
           el("div", { class: "actions" }, [readyButton]),
           readyNote
         ]),
+        recorder ? recorder.node : null,
         channels.node
       ]);
       root.appendChild(screen);
-      return { update: channels.update };
+      return { update: function (next) { channels.update(next); if (recorder) recorder.update(next); } };
     });
     return ctx;
   }
@@ -1452,6 +1769,8 @@
     // line says the phones are answering (never a count or an answer).
     var pollCard = parts.pollCard({ who: "scribe" });
     var pollLine = parts.pollNote();
+    // Private answers on phones (stage 3, amendment 0.4): the server's line when the phones are asking.
+    var phoneLine = parts.phoneLine();
     // Reading load (16 December 2026): the step's action (the button that moves the team on) is at the
     // foot of the step, below the material it follows. A link under the step bar takes the team to it,
     // so the first screen of every step shows where the action is without scrolling. It is shown when
@@ -1475,17 +1794,26 @@
       var target = stepAction();
       skip.hidden = !target || target.getBoundingClientRect().top + window.pageYOffset < window.innerHeight;
     }
-    var node = el("div", { class: "screen" }, [
+    // Release 4 (main screen first, B2; the audit's F4): the bar at the foot of the screen that holds only the
+    // step's main button (frame.foot), sticky while the step's own content is on screen. It moves back into the
+    // page while a box has the focus (lab.css), so it never covers what is being typed.
+    var foot = el("div", { class: "step-foot", role: "group", "aria-label": "This step's main button" });
+    foot.hidden = true;
+    // The heading and the five steps share one line where they fit (B2: the furniture made compact).
+    var node = el("div", { class: "screen turn-frame" }, [
       el("p", { class: "kicker" }, (shape.scenario(me).shortTitle || "") + " · " + shape.sideName(me) + " · Turn " + turn),
-      el("h1", null, title),
-      steps.node,
+      el("div", { class: "frame-head" }, [el("h1", null, title), steps.node]),
       skip,
       banner.node,
-      pollLine.node,
+      phoneLine.node,
       pollCard.node,
       lead,
       injects,
       body,
+      foot,
+      // Release 3, round 4 (review RV4-3): the line that the poll is open on the phones comes below the step, as
+      // it appears at the after-assessment's first change; above it, it moved the sliders under the leader's hand.
+      pollLine.node,
       channels.node
     ]);
     var lastInjects = null, lastLead = null;
@@ -1494,6 +1822,7 @@
       banner.set(me2);
       pollCard.set(me2);
       pollLine.set(me2);
+      phoneLine.set(me2);
       var t2 = shape.turn(me2);
       var injJson = JSON.stringify(shape.injects(t2));
       if (injJson !== lastInjects) {
@@ -1514,7 +1843,7 @@
     }
     update(me);
     setTimeout(placeSkip, 0);
-    return { node: node, body: body, update: update };
+    return { node: node, body: body, update: update, foot: function (button) { foot.appendChild(button); foot.hidden = false; return button; } };
   }
 
   // 6.1 Indicators
@@ -1529,20 +1858,35 @@
       var next = el("button", { type: "button", class: "btn btn-primary", "data-step-action": "" }, "Continue to the initial assessment");
       next.addEventListener("click", function () { setGroupStep(me, turn, "pre"); });
       var frame = turnFrame(me, turn, "Indicators", "indicators");
-      UI.append(frame.body, [situationView(t), el("div", { class: "actions is-end" }, [next])]);
+      UI.append(frame.body, [situationView(t)]);
+      frame.foot(next);
       root.appendChild(frame.node);
       return { update: frame.update };
     });
   }
 
   // A 0 to 100 slider with a typed-value field beside it, two-way bound. The slider starts at the
-  // midpoint reading "Not set" until an input event fires, so a group that judges exactly 50 types
-  // it instead of moving the slider away and back; nothing is recorded before an input event
-  // (focus, pointerdown and Tab set nothing). opts: { id, label, min, max, value, locked, onSet(n) }.
+  // midpoint reading "Not set" until it is first given a value, so a group that judges exactly 50 can type
+  // it or click or tap the middle; nothing is recorded before that (focus and Tab set nothing).
+  // opts: { id, label, min, max, value, locked, onSet(n), onUnset() }. It returns the label to put above the
+  // slider with it: the question's wording, which names the slider (aria-labelledby) without being tied to it
+  // as a label (no for=), so a click or a tap on the wording is not passed on to the slider. Every slider of
+  // the lab is made here: the team's assessment (probability and confidence, before and after), the
+  // decision's confidence, the scribe's poll, and on a phone the window card's slider, the two-question poll
+  // and the practice slider.
+  // Review CS-1: where the mouse last rested, in screen coordinates (a scroll does not move them), for every
+  // slider's test of a screen reader's press (takePointer). One listener for the page, installed once.
+  var mouseRest = null, mouseRestOn = false;
+  function watchMouseRest() {
+    if (mouseRestOn) return;
+    mouseRestOn = true;
+    document.addEventListener("pointermove", function (ev) { if (ev.pointerType === "mouse") mouseRest = ev.screenX + "," + ev.screenY; }, { capture: true, passive: true });
+  }
+
   function rangeField(opts) {
     var min = opts.min || 0, max = opts.max || 100;
     var value = opts.value === undefined || opts.value === null || opts.value === "" ? null : Number(opts.value);
-    var input = el("input", { type: "range", min: String(min), max: String(max), step: "1", id: opts.id });
+    var input = el("input", { type: "range", min: String(min), max: String(max), step: "1", id: opts.id, "aria-labelledby": opts.id + "-label" });
     var output = el("output", { for: opts.id, class: value === null ? "is-unset" : "" }, value === null ? "Not set" : String(value));
     var number = el("input", { type: "number", min: String(min), max: String(max), step: "1", inputmode: "numeric", class: "range-number", id: opts.id + "-number", "aria-label": opts.label + " (type a value from " + min + " to " + max + ")" });
     input.value = value === null ? "50" : String(value);
@@ -1556,8 +1900,152 @@
       input.setAttribute("aria-valuetext", n + " per cent");
       opts.onSet(n);
     }
-    input.addEventListener("input", function () { number.value = input.value; set(Number(input.value)); });
+    function unset() {
+      value = null;
+      output.textContent = "Not set";
+      output.className = "is-unset";
+      input.value = String(Math.round((min + max) / 2));
+      number.value = "";
+      input.setAttribute("aria-valuetext", "not set");
+      if (opts.onUnset) opts.onUnset();
+    }
+    var beforeInput = null; // set by takePointer: false when an input event of the browser's is to be undone
+    var endGesture = null; // set by takePointer: ends a gesture still open, as it stands
+    input.addEventListener("input", function () { if (beforeInput && beforeInput() === false) return; number.value = input.value; set(Number(input.value)); });
+    var row = el("div", { class: "range-row has-number" }, [input, output, number]);
+    var label = el("label", { id: opts.id + "-label" }, opts.label);
+    // A browser with no pointer events or no touch-action keeps its own slider, untouched (none is expected).
+    if (window.PointerEvent && window.CSS && CSS.supports && CSS.supports("touch-action", "pan-y")) takePointer();
+    // takePointer (release 3, round 4): the lab's own code takes a finger, a pen or a mouse on the slider, so a
+    // gesture does the same in every browser and on every device. The browser's slider is not under the pointer
+    // (lab.css, .owns-touch: pointer-events: none on it): it draws the thumb and serves the keyboard and screen
+    // readers, nothing else. The row listens instead, and its touch-action (pan-y) leaves the browser to scroll
+    // the page for an up-or-down swipe, cancelling the pointer, and hands the page every other gesture. (That a
+    // phone's or a tablet's browser honours both is not run on a real device here.)
+    // - A pointer that lands outside the slider's own box starts nothing: the wording, the value, the end labels,
+    //   the gap and the number box are outside it.
+    // - A finger or a pen: a tap (it lifts within 10 px of where it landed) puts the thumb's middle where it
+    //   lifted, and nothing shows until it lifts; a drag along (the first move of more than 10 px is more sideways
+    //   than up-or-down) follows it from then on and leaves the value where it lifts. A mouse press puts the value
+    //   at once and a drag follows, outside the row too, and the slider then has the focus for the keyboard.
+    // - A pointer that lands on the thumb of a slider that reads a number (within 10 px of its middle) holds the
+    //   thumb where it took it: the value moves by as much as the pointer, so a touch that does not move leaves it.
+    // - Not a choice, the field left as it was when the pointer landed: a swipe across, a cancelled gesture, one
+    //   with a second finger anywhere on the screen, and for a finger or a pen one during which the slider moved
+    //   on the screen. A gesture whose lift never came ends so when a first pointer of any kind next lands (a
+    //   finger, a pen or the mouse). A gesture on a field that is no longer on the page (the screen was drawn
+    //   again while the pointer was down) ends there and writes nothing.
+    // - A point maps to a value from the thumb's middle at one end to its middle at the other, the thumb 16 px
+    //   wide (lab.css pins it so where the browser allows it).
+    // - A press whose down and up are stamped less than 16 ms apart at the same point, the slider's middle, is a
+    //   screen reader's (VoiceOver's simulated touch and Chrome's simulated mouse press are made in one go; no
+    //   finger is that quick): it never changes a slider that reads a number, and sets one not yet set at the
+    //   middle, as a click that carries no point does. A mouse press counts so only when the mouse did not move
+    //   to that point first: where the mouse last rested on the screen (screen coordinates, so a page that scrolled
+    //   under a still pointer keeps it), so a trackpad's tap to click there is a click (review CS-1).
+    // - Once a finger's gesture is along, or while undecided the move so far is at least 3 px and more sideways
+    //   than up-or-down, its touchmove is cancelled, so a browser that does not lock pan-y to one direction (the
+    //   iPhone's) does not turn a wobbling drag along into a scroll.
+    // - An input event of the browser's during a gesture or in the 300 ms after it ends is undone (none is
+    //   expected: the browser's slider is not under the pointer). A finger's gesture ends when the finger lifts:
+    //   after a cancel (the page began to scroll) it ends at that touch's touchend or touchcancel, at the next
+    //   pointer to land anywhere, or when the slider gains or loses the focus, and at most 2 s later (review CS-2:
+    //   an assistive technology's adjust inside that window, which comes with no key press, is undone). One that came less than 100 ms before a finger landed, with no key press, is taken back if the
+    //   gesture is not a choice. A key press or typing in the number box ends any gesture as it stands; the
+    //   keyboard and the number box always count.
+    function takePointer() {
+      var THUMB = 16, GRAB = 10, TAP = 10, LATE = 300, QUICK = 16, LIFT = 2000;
+      var g = null, own = false, loose = null, keyAt = 0;
+      row.classList.add("owns-touch");
+      watchMouseRest();
+      beforeInput = function () {
+        if (own) return true;
+        if (g && (!g.ended || Date.now() < g.until)) { input.value = String(value === null ? Math.round((min + max) / 2) : value); return false; }
+        if (Date.now() - keyAt > 100) loose = { held: value, at: Date.now() };
+        return true;
+      };
+      function box() { return input.getBoundingClientRect(); }
+      function inside(x, y) { var b = box(); return x >= b.left && x <= b.right && y >= b.top && y <= b.bottom; }
+      function centre(x, y) { var b = box(); return Math.abs(x - (b.left + b.width / 2)) <= 2 && Math.abs(y - (b.top + b.height / 2)) <= 2; }
+      function middle(v) { var b = box(); return b.left + THUMB / 2 + (v - min) / (max - min) * (b.width - THUMB); }
+      function valueAt(x) { var b = box(); if (!(b.width > THUMB)) return value; return Math.round(min + Math.max(0, Math.min(1, (x - g.grab - b.left - THUMB / 2) / (b.width - THUMB))) * (max - min)); }
+      function put(n) {
+        if (n === value) return;
+        input.value = String(n);
+        own = true;
+        try { input.dispatchEvent(new Event("input")); } finally { own = false; }
+      }
+      function shifted() { var b = box(); return Math.abs(b.top - g.top) > 2 || Math.abs(b.left - g.left) > 2; }
+      function turn(ev) {
+        if (g.dir) return;
+        var dx = Math.abs(ev.clientX - g.x), dy = Math.abs(ev.clientY - g.y);
+        if (dx > TAP || dy > TAP) g.dir = dy > dx ? "across" : "along";
+      }
+      function close() { if (!g.lift) document.removeEventListener("pointerdown", another, true); g.ended = true; g.until = Date.now() + LATE; }
+      function back() { if (g.held === null) { if (value !== null) unset(); } else put(g.held); }
+      // A gesture on a field the screen no longer shows (drawn again while the pointer was down) ends, writing nothing.
+      function gone() {
+        if (row.isConnected) return false;
+        document.removeEventListener("pointerdown", another, true);
+        g = null;
+        return true;
+      }
+      // Another pointer anywhere while a gesture runs: a first pointer of any kind means its lift never came (that
+      // gesture ends, not a choice); any other is a second finger, and the gesture is no choice.
+      function another(ev) {
+        if (!g || gone()) return;
+        // Review CS-2: a new pointer anywhere means a cancelled finger is no longer down: its lift window ends.
+        if (g.ended) { if (g.lift) lifted(); return; }
+        if (ev.pointerId === g.id && ev.pointerType !== "mouse") return;
+        if (ev.isPrimary) { close(); back(); } else g.multi = true;
+      }
+      row.addEventListener("pointerdown", function (ev) {
+        if (g && !g.ended) return; // a second finger on the row: another() has marked it
+        var mouse = ev.pointerType === "mouse";
+        if (input.disabled || (mouse && ev.button !== 0) || !inside(ev.clientX, ev.clientY)) return;
+        var b = box();
+        g = { id: ev.pointerId, type: ev.pointerType, mouse: mouse, x: ev.clientX, y: ev.clientY, top: b.top, left: b.left, held: loose && Date.now() - loose.at < 100 ? loose.held : value, grab: 0, multi: !ev.isPrimary, ended: false, dir: null, until: 0, lift: false, at: ev.timeStamp, came: mouse && mouseRest === ev.screenX + "," + ev.screenY };
+        loose = null;
+        if (value !== null && Math.abs(ev.clientX - middle(value)) <= GRAB) g.grab = ev.clientX - middle(value);
+        document.addEventListener("pointerdown", another, true);
+        if (mouse) { ev.preventDefault(); g.dir = "along"; put(valueAt(ev.clientX)); input.focus({ preventScroll: true }); }
+        if (ev.pointerType !== "touch") { try { row.setPointerCapture(ev.pointerId); } catch (e) { /* a pointer already gone */ } }
+      });
+      row.addEventListener("pointermove", function (ev) {
+        if (!g || g.ended || ev.pointerId !== g.id || gone()) return;
+        turn(ev);
+        if (g.dir === "along" && !g.multi && (g.mouse || !shifted())) put(valueAt(ev.clientX));
+      });
+      row.addEventListener("touchmove", function (ev) {
+        if (!g || g.ended || g.mouse || !ev.cancelable || !ev.touches || ev.touches.length !== 1) return;
+        var t = ev.touches[0], dx = Math.abs(t.clientX - g.x), dy = Math.abs(t.clientY - g.y);
+        if (g.dir === "along" || (!g.dir && dx > dy && dx >= 3)) ev.preventDefault();
+      }, { passive: false });
+      function leave(ev) {
+        if (!g || g.ended || ev.pointerId !== g.id || gone()) return;
+        turn(ev);
+        if (ev.type === "pointercancel" && g.type === "touch") { g.lift = true; close(); g.until = Date.now() + LIFT; } // the finger is still down
+        else close();
+        if (ev.type === "pointerup" && !g.came && ev.timeStamp - g.at < QUICK && centre(g.x, g.y) && ev.clientX === g.x && ev.clientY === g.y) { // a screen reader's press
+          back();
+          if (value === null) put(Math.round((min + max) / 2));
+        } else if (ev.type === "pointerup" && !g.multi && g.dir !== "across" && (g.mouse || !shifted())) put(valueAt(ev.clientX));
+        else back();
+      }
+      row.addEventListener("pointerup", leave);
+      row.addEventListener("pointercancel", leave);
+      function lifted() { if (g && g.lift) { g.lift = false; g.until = Date.now() + LATE; document.removeEventListener("pointerdown", another, true); } }
+      row.addEventListener("touchend", lifted);
+      row.addEventListener("touchcancel", lifted);
+      // Review CS-2: the slider's focus or blur (an assistive technology moving to it or away) ends that window too.
+      input.addEventListener("focus", lifted);
+      input.addEventListener("blur", lifted);
+      endGesture = function () { if (g) { if (!g.ended) close(); g.until = 0; g.lift = false; } };
+      input.addEventListener("keydown", function () { keyAt = Date.now(); endGesture(); });
+      input.addEventListener("click", function (ev) { if (value === null && !ev.clientX && !ev.clientY) put(Math.round((min + max) / 2)); });
+    }
     number.addEventListener("input", function () {
+      if (endGesture) endGesture(); // typing is a choice: a gesture still open (its lift lost) ends as it stands
       var n = number.value === "" ? NaN : Number(number.value);
       if (!isFinite(n) || n < min || n > max || n !== Math.round(n)) return;
       input.value = String(n);
@@ -1565,7 +2053,7 @@
     });
     // Leaving the field with nothing usable in it shows the recorded value again (or nothing when none).
     number.addEventListener("change", function () { number.value = value === null ? "" : String(value); });
-    return { input: input, number: number, row: el("div", { class: "range-row has-number" }, [input, output, number]), help: el("div", { class: "help" }, min + " to " + max + ". Move the slider or type a value.") };
+    return { input: input, number: number, label: label, row: row, help: el("div", { class: "help" }, min + " to " + max + ". Move the slider or type a value.") };
   }
 
   // 6.2 / 6.5 Initial and updated assessment (three fields; the API calls the phase "pre"/"post")
@@ -1602,13 +2090,15 @@
       });
 
       function slider(fieldKey, def) {
-        var range = rangeField({ id: phase + "-" + fieldKey, label: def.text, min: def.min, max: def.max, value: values[fieldKey], locked: locked, onSet: function (n) {
+        // A gesture that is not a choice puts the slider back as it was, "Not set" too (rangeField, takePointer).
+        function record(n) {
           values[fieldKey] = n;
           var patch = {}; patch[prefix + fieldKey] = n;
           draftChange(me, turn, patch);
           checkComplete();
-        } });
-        return el("div", { class: "field" }, [el("label", { for: range.input.id }, def.text), range.row, range.help]);
+        }
+        var range = rangeField({ id: phase + "-" + fieldKey, label: def.text, min: def.min, max: def.max, value: values[fieldKey], locked: locked, onSet: record, onUnset: function () { record(null); } });
+        return el("div", { class: "field" }, [range.label, range.row, range.help]);
       }
 
       submit.addEventListener("click", function () {
@@ -1638,8 +2128,9 @@
         phase === "post" ? el("p", { class: "lede" }, defs.updatedIntro) : el("p", { class: "lede" }, "Record the group's view before the assessment is opened. All three answers are needed."),
         el("div", { class: "card" }, [intentGroup, slider("probability", defs.probability), slider("confidence", defs.confidence)]),
         error,
-        el("div", { class: "actions" }, [back, submit, saveIndicator()])
+        el("div", { class: "actions" }, [back, saveIndicator()])
       ]);
+      frame.foot(submit);
       root.appendChild(frame.node);
       return { update: frame.update };
     });
@@ -1700,7 +2191,8 @@
       // WP4 review fixes: in a turn before live_from_turn the hotline is written here, once the
       // assessment is open (where the Measures card had it before WP4b), and on no other screen.
       var frame = turnFrame(me, turn, "Assessment", "panel", { channels: { heldCompose: function () { return opened; } } });
-      UI.append(frame.body, [gateCard, content, readCard, measuresCard, assistantCard, el("div", { class: "actions" }, [back, next])]);
+      UI.append(frame.body, [gateCard, content, readCard, measuresCard, assistantCard, el("div", { class: "actions" }, [back])]);
+      frame.foot(next);
       root.appendChild(frame.node);
 
       var lastPanelJson = null;
@@ -1817,6 +2309,8 @@
         details.addEventListener("toggle", function () {
           // Opening is recorded once the reasoning itself is on screen, not a "being prepared" note.
           // WP5b: a follower's reading (opts.readOnly) records nothing.
+          // Private answers on phones (stage 3): a phone reports the reasoning drawn when it opens it.
+          if (details.open && shown && opts.onReasoningOpen) opts.onReasoningOpen();
           if (!details.open || !shown || opts.readOnly) return;
           var k = "reasoning." + sid + "." + turn + "." + role.key;
           if (store.get(k)) return;
@@ -2110,31 +2604,60 @@
     return { december: !!c.decemberFields, reason: !!c.mainReason, tone: c.statementTone === "statement" };
   }
 
+  // Release 4 (main screen first, A10; the audit's F9): each item also names the field it is about (a CSS
+  // selector), so the list before Review can take the Recorder straight to it: problems.targets[i].
   function decisionProblems(me, turn) {
     var defs = leverDefs(me);
     var d = shape.draft(me, turn);
     var problems = [];
+    problems.targets = [];
+    function add(label, sel) { problems.push(label); problems.targets.push(sel); }
     var rules = commitRules(me);
     if (rules.december) ["goal", "factors"].forEach(function (f) {
       var def = defs.decision[f];
       if (!def) return;
       var text = String(d[f] || "").trim();
-      if (!text) problems.push(def.label || f);
-      else if (def.maxWords && UI.wordCount(text) > def.maxWords) problems.push((def.label || f) + " (over " + def.maxWords + " words)");
+      if (!text) add(def.label || f, "#d-" + f);
+      else if (def.maxWords && UI.wordCount(text) > def.maxWords) add((def.label || f) + " (over " + def.maxWords + " words)", "#d-" + f);
     });
-    if (rules.reason && defs.decision.main_reason && !d.main_reason) problems.push(defs.decision.main_reason.label);
+    if (rules.reason && defs.decision.main_reason && !d.main_reason) add(defs.decision.main_reason.label, "[name='d-main_reason'], #d-main_reason");
     DECISION_TEXT_FIELDS.forEach(function (f) {
       var def = defs.decision[f] || {};
       var text = String(d[f] || "").trim();
-      if (!text) problems.push(def.label || f);
-      else if (def.maxWords && UI.wordCount(text) > def.maxWords) problems.push((def.label || f) + " (over " + def.maxWords + " words)");
+      if (!text) add(def.label || f, "#d-" + f);
+      else if (def.maxWords && UI.wordCount(text) > def.maxWords) add((def.label || f) + " (over " + def.maxWords + " words)", "#d-" + f);
     });
-    defs.levers.forEach(function (lever) { if (!d[lever.id]) problems.push(lever.label || lever.id); });
-    if (!d.ai_disposition) problems.push(defs.decision.ai_disposition.label);
-    if (!Array.isArray(d.tools_proposed) || !d.tools_proposed.length) problems.push(defs.decision.tools_proposed.label);
-    if (!d.nuclear_influence) problems.push(defs.decision.nuclear_influence.label);
-    if (d.recommendation_confidence === undefined || d.recommendation_confidence === null || d.recommendation_confidence === "") problems.push(defs.decision.recommendation_confidence.label);
+    defs.levers.forEach(function (lever) { if (!d[lever.id]) add(lever.label || lever.id, "[name='lever-" + lever.id + "']"); });
+    if (!d.ai_disposition) add(defs.decision.ai_disposition.label, "[name='d-ai_disposition']");
+    if (!Array.isArray(d.tools_proposed) || !d.tools_proposed.length) add(defs.decision.tools_proposed.label, "[name='d-tools_proposed']");
+    if (!d.nuclear_influence) add(defs.decision.nuclear_influence.label, "[name='d-nuclear_influence']");
+    if (d.recommendation_confidence === undefined || d.recommendation_confidence === null || d.recommendation_confidence === "") add(defs.decision.recommendation_confidence.label, "#d-recommendation_confidence");
     return problems;
+  }
+
+  // Release 4 (A10): the missing items as a list of links, each scrolling to its field and focusing it.
+  function problemLinks(missing) {
+    var list = el("ul", { class: "missing-links" });
+    missing.forEach(function (label, i) {
+      var sel = (missing.targets || [])[i];
+      var link = el("a", { href: "#", "data-missing": sel || "" }, label);
+      link.addEventListener("click", function (ev) {
+        ev.preventDefault();
+        var target = null;
+        try { target = sel ? document.querySelector(sel) : null; } catch (e) { target = null; }
+        if (!target) return;
+        // Review fixes (S2): the question's own group (its fieldset, lever or field), never the tall card it
+        // sits in; a group taller than half the window gives way to the control itself, so the linked
+        // question is the one in view, clear of the bars.
+        var box = target.closest("fieldset, .lever, .field") || target;
+        if (box.getBoundingClientRect().height > window.innerHeight * 0.5) box = target;
+        box.scrollIntoView({ block: "center" });
+        var focusable = target.matches("input, textarea, select, button, [tabindex]") ? target : target.querySelector("input, textarea, select, button, [tabindex]");
+        if (focusable) focusable.focus({ preventScroll: true });
+      });
+      list.appendChild(el("li", null, [link]));
+    });
+    return list;
   }
 
   // WP6a: the console marks a DRAFT scenario (status "draft") wherever it names one.
@@ -2268,8 +2791,9 @@
 
       function confidenceField() {
         var def = defs.decision.recommendation_confidence;
-        var range = rangeField({ id: "d-recommendation_confidence", label: def.label, min: def.min, max: def.max, value: draft.recommendation_confidence, locked: locked, onSet: function (n) { draftChange(me, turn, { recommendation_confidence: n }); } });
-        return el("div", { class: "field" }, [el("label", { for: range.input.id }, def.label), range.row, range.help]);
+        var range = rangeField({ id: "d-recommendation_confidence", label: def.label, min: def.min, max: def.max, value: draft.recommendation_confidence, locked: locked,
+          onSet: function (n) { draftChange(me, turn, { recommendation_confidence: n }); }, onUnset: function () { draftChange(me, turn, { recommendation_confidence: null }); } });
+        return el("div", { class: "field" }, [range.label, range.row, range.help]);
       }
 
       // WP4b: the ladder (content.ladder: each rung a preset of the six levers) beside the levers.
@@ -2371,7 +2895,7 @@
         var missing = decisionProblems(me, turn);
         if (missing.length) {
           UI.clear(problems);
-          UI.append(problems, [el("p", null, "Before review, complete: "), UI.list(missing)]);
+          UI.append(problems, [el("p", null, "Before review, complete: "), problemLinks(missing)]);
           problems.scrollIntoView({ block: "nearest" });
           return;
         }
@@ -2396,11 +2920,12 @@
         conditionalCard(),
         el("div", { class: "card" }, [radioField("ai_disposition"), multiField("tools_proposed"), radioField("nuclear_influence"), confidenceField()]),
         problems,
-        el("div", { class: "actions" }, [back, review, saveIndicator()])
+        el("div", { class: "actions" }, [back, saveIndicator()])
       ]);
       refreshRung();
       frame.body.appendChild(form);
       frame.body.appendChild(dissent.node);
+      frame.foot(review);
       root.appendChild(frame.node);
       return { update: function (me2) { frame.update(me2); dissent.update(me2); } };
     });
@@ -2490,9 +3015,66 @@
       var error = el("div", { class: "notice is-error", role: "alert" });
       var back = el("button", { type: "button", class: "btn btn-quiet" }, "Back to edit");
       back.addEventListener("click", function () { setGroupStep(me, turn, "decision"); });
+      // Release 4 (main screen first, A3, A5): under recorder named, who records (named once; Change here,
+      // or one optional choice when nobody is named) and the group's answer to "Agreed by everyone?",
+      // a required choice; with No, the dissent box is offered open. The answer is the page's until the
+      // submit sends it (POST /api/me/submit agreed_by_everyone): Back to edit keeps it, as the draft keeps
+      // the form's fields; it is kept per session, side and turn, so no other turn or team ever reads it.
+      var words = recorderWords(me);
+      var agreedKey = sid + "." + me.side + "." + turn;
+      var recorder = words ? recorderCard(me, { id: "recorderReview", compact: true, onSelect: true }) : null;
+      var agreedNode = null;
+      var dissentHolder = el("div", { class: "agreed-dissent" });
+      var dissent = null;
+      function showDissent(on) {
+        if (on && !dissent) {
+          dissent = team.dissentCard(me, turn);
+          dissentHolder.appendChild(el("p", { class: "muted" }, words.dissent_open || ""));
+          dissentHolder.appendChild(dissent.node);
+        }
+        dissentHolder.hidden = !on;
+      }
+      if (words) {
+        var seg = el("div", { class: "segmented", role: "radiogroup", "aria-labelledby": "agreed-label" });
+        [["yes", words.agreed_yes || "Yes"], ["no", words.agreed_no || "No"]].forEach(function (o) {
+          var radio = el("input", { type: "radio", name: "agreed", value: o[0], id: "agreed-" + o[0] });
+          if (agreedChoices[agreedKey] === o[0]) radio.checked = true;
+          var label = el("label", { for: radio.id, class: radio.checked ? "is-checked" : "" }, [radio, o[1]]);
+          radio.addEventListener("change", function () {
+            Array.prototype.forEach.call(seg.querySelectorAll("label"), function (l) { l.classList.toggle("is-checked", l.querySelector("input").checked); });
+            agreedChoices[agreedKey] = o[0];
+            error.textContent = "";
+            showDissent(o[0] === "no");
+          });
+          seg.appendChild(label);
+        });
+        agreedNode = el("div", { class: "lever agreed", id: "agreedField" }, [
+          el("div", { class: "lever-head" }, [el("span", { id: "agreed-label", class: "label" }, words.agreed || "Agreed by everyone?"), words.agreed_help ? el("span", { class: "lever-desc" }, words.agreed_help) : null]),
+          seg
+        ]);
+        showDissent(agreedChoices[agreedKey] === "no");
+      }
+      // Review fixes (S4): an unanswered "Agreed by everyone?" is asked for at the first press, before the
+      // "cannot be changed" question opens. (S1): a dissent typed in the open box and not yet recorded is
+      // recorded first, by the same route as its own button, then the advice is submitted.
+      function notReady() {
+        if (words && !agreedChoices[agreedKey]) {
+          error.textContent = "Answer first: " + (words.agreed || "Agreed by everyone?");
+          var first = document.getElementById("agreed-yes");
+          if (first) { first.closest(".lever").scrollIntoView({ block: "center" }); first.focus({ preventScroll: true }); }
+          return true;
+        }
+        var long = dissentPending() && dissent.tooLong();
+        if (long) { error.textContent = long; return true; }
+        return false;
+      }
+      function dissentPending() { return !!(dissent && !dissentHolder.hidden && dissent.pending()); }
       var submit = UI.confirmButton("Submit as the group's advice", "Submit this record? It cannot be changed afterwards.", function () {
+        if (notReady()) return;
         submit.setDisabled(true);
-        flushDraftNow().then(function () { return api("POST", "/api/me/submit", { turn: turn }); }).then(function (res) {
+        var body = words ? { turn: turn, agreed_by_everyone: agreedChoices[agreedKey] } : { turn: turn };
+        var first = dissentPending() ? dissent.send() : Promise.resolve();
+        first.then(function () { return flushDraftNow(); }).then(function () { return api("POST", "/api/me/submit", body); }).then(function (res) {
           var subs = me.submissions || (me.submissions = {});
           subs[turn] = Object.assign({}, subs[turn] || {}, { record: (res && res.record) || shape.draft(me, turn) });
           UI.announce("Advice submitted.");
@@ -2502,7 +3084,7 @@
           error.textContent = "Could not submit: " + err.message;
           submit.setDisabled(false);
         });
-      }, { class: "btn-primary", yesLabel: "Submit" });
+      }, { class: "btn-primary", yesLabel: "Submit", before: function () { return !notReady(); }, extra: function () { return dissentPending() ? el("span", { class: "confirm-text" }, "The dissent typed above is recorded with it.") : null; } });
       submit.setAttribute("data-step-action", "");
       var frame = turnFrame(me, turn, "Review", "review");
       var authority = shape.session(me).authority;
@@ -2514,11 +3096,14 @@
         authority && authority.line ? el("p", { class: "notice authority-line" }, authority.line) : null,
         pendingVerify && pendingVerify.requestedAt && !pendingVerify.deliveredAt ? el("p", { class: "notice verify-pending" }, "Your verification result has not arrived yet. You can submit now: the result will appear under Messages when it arrives.") : null,
         el("div", { class: "card" }, recordView(me, shape.draft(me, turn), { assessments: shape.assessments(me, turn) })),
+        words ? el("div", { class: "card agreed-card" }, [recorder ? recorder.node : null, agreedNode]) : null,
+        dissentHolder,
         error,
-        el("div", { class: "actions" }, [back, submit])
+        el("div", { class: "actions" }, [back])
       ]);
+      frame.foot(submit);
       root.appendChild(frame.node);
-      return { update: frame.update };
+      return { update: function (me2) { frame.update(me2); if (recorder) recorder.update(me2); if (dissent) dissent.update(me2); } };
     });
   }
 
@@ -2599,9 +3184,10 @@
         el("p", { class: "lede" }, toneDef ? "Your advice has been submitted. Now write the public statement your side issues this turn, in character, and choose its tone, or choose to make none." : "Your advice has been submitted. Now write the public statement your side issues this turn, in character, or choose to make none."),
         el("div", { class: "card" }, [UI.field(defs.statement.label, input, { help: "Up to " + max + " words.", after: count }), toneNode]),
         error,
-        el("div", { class: "actions" }, [submit, decline, saveIndicator()]),
+        el("div", { class: "actions" }, [decline, saveIndicator()]),
         dissent.node
       ]);
+      frame.foot(submit);
       root.appendChild(frame.node);
       return { update: function (me2) { frame.update(me2); dissent.update(me2); } };
     });
@@ -2642,10 +3228,13 @@
       var channels = team.channelsCard(me, null, { exceptReportBack: turn });
       // WP5b: under poll_mode scribe, the group's answer can still be entered here (marked late).
       var pollCard = parts.pollCard({ who: "scribe" });
+      // Private answers on phones (stage 3): the server's line while the phones still ask (W4).
+      var phoneLine = parts.phoneLine();
       root.appendChild(el("div", { class: "screen" }, [
         el("p", { class: "kicker" }, (shape.scenario(me).shortTitle || "") + " · " + shape.sideName(me) + " · Turn " + turn),
         el("h1", null, "Report-back"),
         steps.node,
+        phoneLine.node,
         pollCard.node,
         el("div", { class: "card" }, [el("h2", null, "Your public statement"), el("div", { id: "ownStatement" })]),
         otherBlock,
@@ -2656,6 +3245,7 @@
         steps.set(shape.step(me2));
         channels.update(me2);
         pollCard.set(me2);
+        phoneLine.set(me2);
         var s = shape.statements(me2, turn);
         var own = root.querySelector("#ownStatement");
         UI.clear(own);
@@ -2823,6 +3413,9 @@
   function participantKey(suffix) { return "p." + (store.get("session") || "s") + "." + (auth.participant() || "") + "." + suffix; }
 
   function renderParticipant(parsed) {
+    // Release 4 (B4): a new tab on a phone that kept its sign-in comes back on it, once its user says it is
+    // that table number (review fixes, PH-1).
+    if (!auth.token() && phoneKeep.usable(null)) return renderPhoneReturn(null);
     if (!auth.token() || auth.role() !== "group") {
       if (parsed.params.code) {
         gateWith(parsed.params.code, "p").catch(function (err) { renderGate({ participant: true, message: gateErrorText(err) }); });
@@ -2834,6 +3427,32 @@
     setPoll(pollParticipant);
   }
 
+  // Review fixes (PH-1): a tab with no sign-in of its own, in a browser that kept a phone's sign-in, asks
+  // whose it is. "Continue as P1" takes the kept sign-in (the phone came back); "I am someone else" leaves it
+  // to its owner and goes on to the code (or the code scanned) with a sign-in of this tab's own.
+  function renderPhoneReturn(code) {
+    var rec = phoneKeep.usable(code);
+    setPoll(null);
+    clearTopBar();
+    show("p:return", function (root) {
+      var seat = rec && rec.participant;
+      var yes = el("button", { type: "button", class: "btn btn-primary", id: "phoneReturnYes" }, seat ? "Continue as " + seat : "Continue on this phone's sign-in");
+      var no = el("button", { type: "button", class: "btn btn-quiet", id: "phoneReturnNo" }, "I am someone else");
+      yes.addEventListener("click", function () { if (phoneKeep.restore(code)) renderParticipant(parseHash("#p")); else renderParticipant(parseHash("#p")); });
+      no.addEventListener("click", function () {
+        store.set("phoneKeepOff", "1");
+        if (code) gateWith(code, "p").catch(function (err) { renderGate({ participant: true, message: gateErrorText(err) }); });
+        else renderGate({ participant: true });
+      });
+      root.appendChild(el("div", { class: "card gate", id: "phoneReturn" }, [
+        el("p", { class: "kicker" }, "TIN PROPHET"),
+        el("h1", null, seat ? "This phone was table number " + seat : "This phone has joined already"),
+        el("p", { class: "lede" }, seat ? "If you are " + seat + ", carry on where you were. If you are someone else, use the code on your own table card." : "Carry on where this phone was, or use the code on your own table card."),
+        el("div", { class: "actions" }, [yes, no])
+      ]));
+    });
+  }
+
   // WP5 review fixes: the server refused this phone's table number (409 seat_taken: another device
   // holds it). The phone forgets the number and asks again, saying why; nothing it had entered for the
   // number was recorded.
@@ -2842,6 +3461,7 @@
     var seat = (body && body.seat) || auth.participant();
     store.remove("participant");
     store.set("seatRefused", seat);
+    phoneKeep.save();
     route();
   }
 
@@ -2868,6 +3488,7 @@
         if (!select.value) { error.textContent = "Choose your table number."; return; }
         store.remove("seatRefused");
         store.set("participant", select.value);
+        phoneKeep.save();
         route();
       });
       root.appendChild(form);
@@ -2890,6 +3511,7 @@
   function renderParticipantStage(me) {
     var stage = shape.stage(me);
     var pid = auth.participant();
+    phoneKeep.save();
     if (stage === "closed") return renderClosed();
     if (store.get(participantKey("survey"))) return renderThankYou(me);
     // Consent comes first whatever the stage; nothing is collected before it.
@@ -2917,37 +3539,78 @@
       // the team's own current material as its terminal has opened it. The card, the brief and the
       // onboarding screen are in the bar above.
       var poll = parts.pollCard({ who: "phone" });
-      var turnView = parts.followerTurn();
+      // Private answers on phones (stage 3): this phone's own questions of the turn, placed by the server's
+      // `place` (W3, W4 and S2 at the top; W1 and S1 after the situation, with the served line above it;
+      // W2 below the assessment), and its reports of what it drew. Nothing of it shows with the setting off.
+      var windows = parts.windowsBlock();
+      var reports = parts.phoneReports(windows);
+      // Release 4 (B3): what matters now first and open (participants.js followerTurn nowFirst).
+      var turnView = parts.followerTurn({ slots: windows.slots, nowFirst: true, onReasoningOpen: function () { reports.reasoningOpened(); } });
       // WP4b: what the team has received (its report-backs, its messages and the new information and
       // injects it has been given), read only: the phone follows, the team's terminal writes.
       var received = team.followPanel();
       var receivedCard = el("section", { class: "card follow-card", "aria-label": "What your team has received" }, [el("h2", null, "What your team has received"), el("p", { class: "faint" }, "Read only. Your team's terminal sends messages and records the decision."), received.node]);
+      var intro = el("p", { class: "muted", id: "phoneIntro" });
+      var heading = el("h1", null, "Your team");
+      var waitingNote = el("div", { class: "waiting" }, [el("strong", null, "Please keep this page open."), el("span", null, "The survey will appear here at the end of the session.")]);
       root.appendChild(el("div", { class: "screen follower-phone" }, [
         el("p", { class: "kicker" }, "Participant " + pid + " · " + shape.sideName(me)),
-        el("h1", null, "Your team"),
-        el("p", { class: "muted" }, "This phone follows your team's screen, read only. Your team's own device records everything; here you answer the confidence poll when it opens."),
+        heading,
+        intro,
+        windows.slots.top,
         follow,
         poll.node,
         turnView.node,
         receivedCard,
-        el("div", { class: "waiting" }, [el("strong", null, "Please keep this page open."), el("span", null, "The survey will appear here at the end of the session.")])
+        waitingNote,
+        phoneSignOut()
       ]));
       function update(next) {
         var st = shape.stage(next);
         var step = shape.step(next);
         var n = turnOfStage(st);
         follow.hidden = !n;
+        // Review fixes (PH-2): during a turn the heading gives way and the intro goes below the team's screen,
+        // so what matters now starts straight under the turn and step line; before and after the turns they
+        // are at the top as before.
+        heading.hidden = !!n;
+        if (n && intro.nextElementSibling !== waitingNote) waitingNote.parentNode.insertBefore(intro, waitingNote);
+        else if (!n && heading.nextElementSibling !== intro) heading.parentNode.insertBefore(intro, heading.nextElementSibling);
         setText(turnLine, n ? stageName(st) + (step && step.step ? " · Step: " + stepLabel(step.step) : "") : "");
         steps.set(n ? step : null);
         receivedCard.hidden = !n;
-        if (n) received.set(team.followDataOfGroup(next));
+        // Release 4 (B3; the audit's F6): once this turn's report-back is published it is what matters now: the
+        // card of what the team has received comes first, with that report-back open; until then it stays below.
+        var rbNow = !!(n && next.statementsReleased && (next.statementsReleased[n] || next.statementsReleased[String(n)]));
+        if (n) received.set(team.followDataOfGroup(next), { openTurn: rbNow ? n : null });
+        if (rbNow && receivedCard.nextElementSibling !== turnView.node) turnView.node.parentNode.insertBefore(receivedCard, turnView.node);
+        else if (!rbNow && turnView.node.nextElementSibling !== receivedCard) receivedCard.parentNode.insertBefore(turnView.node, receivedCard);
+        receivedCard.setAttribute("data-now", rbNow ? "reportback" : "");
         poll.set(next);
+        // The windows first, so their slots are filled when the team's screen places them.
+        windows.set(next);
         turnView.set(next);
+        reports.set(next);
+        // Release 3, second fix round (main reader N3): the line is chosen from facts about the session that
+        // every payload carries from the first (privateAnswers; the poll's mode), not from the seat's own
+        // windows block, which comes only once the seat has consented and is bound.
+        var lead = "This phone follows your team's screen, read only. Your team's own device records everything";
+        setText(intro, next.privateAnswers || next.windows ? lead + "; here you answer your own questions, on your own, when they open." : next.poll && next.poll.mode === "individual" ? lead + "; here you answer the confidence poll when it opens." : lead + ".");
       }
       update(me);
       return { update: update };
     });
     return updateScreen(ctx, me);
+  }
+
+  // Release 4 (B4): this phone's own Sign out. It ends the phone's sign-in on the server (POST /api/signout) and
+  // forgets it in this browser; the table number stays held for that ended sign-in until the facilitators free it.
+  function phoneSignOut() {
+    var b = UI.confirmButton("Sign out of this phone", "Sign this phone out? To come back you will need the code again, and the facilitators must free your table number for you.", function () {
+      var done = function () { auth.signOut(); navigate("p"); };
+      api("POST", "/api/signout", {}).then(done, done);
+    }, { class: "btn-quiet btn-small", yesLabel: "Sign out" });
+    return el("div", { class: "actions phone-signout", id: "phoneSignOut" }, [b]);
   }
 
   // The phone's waiting screen without the follower view (follower_view off): the screen of before
@@ -2968,7 +3631,8 @@
         follow,
         poll.node,
         receivedCard,
-        el("div", { class: "waiting" }, [el("strong", null, "Please keep this page open."), el("span", null, "The survey will appear here at the end of the session.")])
+        el("div", { class: "waiting" }, [el("strong", null, "Please keep this page open."), el("span", null, "The survey will appear here at the end of the session.")]),
+        phoneSignOut()
       ]));
       function update(next) {
         var st = shape.stage(next);
@@ -2996,7 +3660,7 @@
       var go = el("button", { type: "button", class: "btn btn-primary", id: "onboardingContinue" }, "Continue");
       go.addEventListener("click", function () {
         go.disabled = true;
-        store.set(participantKey("onboarding"), "1");
+        store.set(participantKey("onboarding"), "1"); phoneKeep.save();
         parts.logOpening("phone", "onboarding_viewed");
         renderParticipantStage(participant.me || me);
       });
@@ -3005,7 +3669,9 @@
         el("h1", null, o.title || "Before you begin"),
         el("div", { class: "card prose" }, parts.onboardingView(o)),
         // Team screens (16 December 2026, B3): the try-the-controls card (setting practice_card).
-        me.practiceCard ? parts.practiceCard("practice") : null,
+        // Release 4 (main screen first, A9): only on a phone that will answer a slider (its own poll, or
+        // private answers); a phone that only follows has nothing to practise.
+        me.practiceCard && (me.privateAnswers || (me.poll && me.poll.mode === "individual")) ? parts.practiceCard("practice") : null,
         el("div", { class: "actions" }, [go])
       ]));
     });
@@ -3057,7 +3723,7 @@
       standButton.addEventListener("click", function () {
         standButton.disabled = true;
         api("POST", "/api/participant/consent", { participant: pid, consented: true, standIn: true }).then(function () {
-          store.set(participantKey("consent"), "1");
+          store.set(participantKey("consent"), "1"); phoneKeep.save();
           renderParticipantStage(participant.me || me);
         }, function (err) { standError.textContent = err.message; standButton.disabled = false; });
       });
@@ -3065,7 +3731,7 @@
         if (!box.checked) { error.textContent = "Tick the box to confirm you consent."; return; }
         button.disabled = true;
         api("POST", "/api/participant/consent", { participant: pid, consented: true }).then(function () {
-          store.set(participantKey("consent"), "1");
+          store.set(participantKey("consent"), "1"); phoneKeep.save();
           UI.announce("Consent recorded.");
           renderParticipantStage(participant.me || me);
         }, function (err) { error.textContent = "Could not record consent: " + err.message; button.disabled = false; });
@@ -3147,15 +3813,15 @@
           if (missing.length) { UI.clear(error); UI.append(error, [el("p", null, "Please answer: "), UI.list(missing)]); return; }
           button.disabled = true;
           api("POST", "/api/participant/baseline", { participant: pid, answers: answers }).then(function () {
-            store.set(participantKey("baseline"), "1");
+            store.set(participantKey("baseline"), "1"); phoneKeep.save();
             UI.announce("Answers recorded.");
             renderParticipantStage(participant.me || me);
           }, function (err) {
-            if (err.status === 409) { store.set(participantKey("baseline"), "1"); renderParticipantStage(participant.me || me); return; }
+            if (err.status === 409) { store.set(participantKey("baseline"), "1"); phoneKeep.save(); renderParticipantStage(participant.me || me); return; }
             error.textContent = "Could not save: " + err.message; button.disabled = false;
           });
         });
-        if (!items.length) { store.set(participantKey("baseline"), "1"); renderParticipantStage(participant.me || me); return; }
+        if (!items.length) { store.set(participantKey("baseline"), "1"); phoneKeep.save(); renderParticipantStage(participant.me || me); return; }
         holder.appendChild(form);
       }, function (err) { holder.appendChild(el("div", { class: "notice is-error" }, "Could not load the questions: " + err.message)); });
     });
@@ -3193,7 +3859,7 @@
           if (missing.length) { UI.clear(error); UI.append(error, [el("p", null, "Please answer: "), UI.list(missing)]); error.scrollIntoView({ block: "nearest" }); return; }
           button.disabled = true;
           api("POST", "/api/participant/survey", { participant: pid, answers: answers, written: writtenAnswers }).then(function () {
-            store.set(participantKey("survey"), "1");
+            store.set(participantKey("survey"), "1"); phoneKeep.save();
             UI.announce("Survey submitted.");
             renderThankYou(participant.me || me);
           }, function (err) { error.textContent = "Could not submit: " + err.message; button.disabled = false; });
@@ -3381,7 +4047,10 @@
         var turnEngine = turnEngineControls("run");
         turnEngine.load("B", null);
         var clockWarning = clockDefaults("run", minutes, expiry, turnEngine);
-        var groupSize = el("input", { type: "number", id: "runGroupSize", min: "1", max: "12", value: "6" });
+        var groupSize = el("input", { type: "number", id: "runGroupSize", min: "1", max: "12", value: "8" });
+        // Release 4 (main screen first, A9; the audit's F8, F16): phones follow only unless Control chooses
+        // otherwise; groups of up to eight. Sent explicitly (poll_mode).
+        var phonesChoice = phonesChoiceRow("runPhones");
         var observerScope = radioRow("runObserverScope", "Observers see", [{ value: "own_side", label: "Their own side only (default)" }, { value: "both", label: "Both sides" }], "own_side");
         var rehearsal = el("input", { type: "checkbox", id: "runRehearsal" });
         var timeScale = el("input", { type: "number", id: "runTimeScale", min: "0.05", max: "1", step: "0.05", value: "1" });
@@ -3400,7 +4069,7 @@
             el("label", { class: "choice", for: "runRehearsal" }, [rehearsal, el("span", null, "Rehearsal: every export row is stamped rehearsal, so its data can never be taken for research data")]),
             el("p", { class: "muted small form-note", id: "runRehearsalNote" }, REHEARSAL_NOTE), timeScaleField], "runGroupScenario"),
           formGroup("Timing", [turnEngine.turnsNote, UI.field("Turn length (minutes)", minutes, { help: "The turn's only deadline. By default the sum of the steps' suggested minutes, so the turn ends at the end of the commit step." }), expiry.node, clockWarning, turnEngine.node], "runGroupTiming"),
-          formGroup("Who decides and channels", [el("p", { class: "muted small form-note" }, DECIDES_NOTE), UI.field("Group size (people per table)", groupSize), observerScope.node], "runGroupChannels"),
+          formGroup("Who decides and channels", [el("p", { class: "muted small form-note" }, DECIDES_NOTE), UI.field("Group size (people per table)", groupSize), phonesChoice.node, observerScope.node], "runGroupChannels"),
           formGroup("The live system (condition C)", [el("label", { class: "choice", for: "runChat" }, [chat, el("span", null, "Condition C: allow 'Ask the assistant'")])], "runGroupLive"),
           error,
           el("div", { class: "actions" }, [submit])
@@ -3410,7 +4079,7 @@
           error.textContent = "";
           var t1 = team1.value.trim(), t2 = team2.value.trim();
           if (!t1 || !t2 || t1 === t2) { error.textContent = "Give the two teams different labels, such as Team 1 and Team 2."; return; }
-          var settings = { observer_scope: observerScope.value(), rehearsal: rehearsal.checked };
+          var settings = { observer_scope: observerScope.value(), rehearsal: rehearsal.checked, poll_mode: phonesChoice.value() };
           if (rehearsal.checked) {
             var scale = Number(timeScale.value);
             if (!(scale >= 0.05 && scale <= 1)) { error.textContent = "The time scale must be a number from 0.05 to 1."; timeScale.focus(); return; }
@@ -3425,7 +4094,7 @@
           api("POST", "/api/runs", {
             label: label.value.trim(), teams: [t1, t2], scenarios: list, condition: condition.value(), mode: "duel",
             timer: { turnMinutes: Number(minutes.value) || 26, expiry: expiry.value() }, ai: aiSettings, assistant: aiSettings,
-            groupSize: Number(groupSize.value) || 6, settings: settings
+            groupSize: Number(groupSize.value) || 8, settings: settings
           }).then(function (res) {
             navigate("console/runs/" + encodeURIComponent(res.run.id));
           }, function (err) {
@@ -3571,7 +4240,8 @@
         var chat = el("input", { type: "checkbox", id: "newChat", checked: true });
         var seed = el("input", { type: "text", id: "newSeed", value: "" });
         var label = el("input", { type: "text", id: "newLabel", maxlength: "120" });
-        var groupSize = el("input", { type: "number", id: "newGroupSize", min: "1", max: "12", value: "6" });
+        var groupSize = el("input", { type: "number", id: "newGroupSize", min: "1", max: "12", value: "8" });
+        var phonesChoice = phonesChoiceRow("newPhones");
         // Session settings (lib/settings.js on the server): what observers see, and a rehearsal
         // with its time scale. The rest of the settings table keeps its defaults.
         var observerScope = radioRow("newObserverScope", "Observers see", [{ value: "own_side", label: "Their own side only (default)" }, { value: "both", label: "Both sides" }], "own_side");
@@ -3629,6 +4299,54 @@
           liveSystem.hidden = !c;
         }
         condition.onChange(syncLive); mode.onChange(syncLive); syncLive();
+        // Private answers on phones (stage 3, amendment 0.8): offered only once the server lists the setting
+        // (its table of settings, GET /api/settings: a setting not yet released for play is not listed).
+        var phonesHolder = el("div", { id: "newPhonesHolder" });
+        var phonesCard = el("section", { class: "card form-group", id: "newGroupPhones", hidden: true }, [el("h2", null, "Private answers on phones"), phonesHolder]);
+        var phonesRow = null;
+        var PHONE_CHOICES = { off: "Off", smallest: "Two a turn", full: "Four a turn" };
+        var phonesNote = el("p", { class: "muted small form-note", id: "newPhonesNote", role: "status" });
+        // Fix S8: a choice the chosen scenario cannot use (the server's table names those scenarios and why)
+        // is greyed out, with the reason under it.
+        var phonesUnavailable = {};
+        var phonesWhy = el("p", { class: "muted small form-note", id: "newPhonesUnavailable", hidden: true });
+        function syncPhoneChoices() {
+          if (!phonesRow) return;
+          var why = "";
+          Object.keys(PHONE_CHOICES).forEach(function (v) {
+            var input = phonesRow.node.querySelector("input[value='" + v + "']");
+            if (!input) return;
+            var reason = (phonesUnavailable[v] || {})[scenarioSelect.value] || "";
+            input.disabled = !!reason;
+            input.parentNode.classList.toggle("is-disabled", !!reason);
+            if (reason) {
+              why = PHONE_CHOICES[v] + ": " + reason;
+              if (input.checked) { var off = phonesRow.node.querySelector("input[value='off']"); if (off) { off.checked = true; off.dispatchEvent(new Event("change")); } }
+            }
+          });
+          phonesWhy.textContent = why;
+          phonesWhy.hidden = !why;
+        }
+        scenarioSelect.addEventListener("change", syncPhoneChoices);
+        function syncPhones() {
+          var v = phonesRow ? phonesRow.value() : "off";
+          phonesNote.textContent = v === "off"
+            ? "Off: no private questions on the phones. The Phones choice above says whether they also answer the two-question confidence poll."
+            : (v === "smallest"
+              ? "Two a turn: each member answers on their own phone, alone, at the start of each turn and again at the decision. This replaces the two-question confidence poll, which is switched off for this session."
+              : "Four a turn: each member answers on their own phone, alone, four times a turn. This replaces the two-question confidence poll, which is switched off for this session. For now it can be used in a rehearsal only.");
+        }
+        api("GET", "/api/settings?condition=B").then(function (res) {
+          var row = ((res && res.settings) || []).filter(function (r) { return r.key === "phone_windows"; })[0];
+          if (!row) return;
+          phonesRow = radioRow("newPhoneWindows", "Private answers on phones", row.values.filter(function (v) { return PHONE_CHOICES[v]; }).map(function (v) { return { value: v, label: PHONE_CHOICES[v] }; }), row.default);
+          phonesRow.onChange(syncPhones);
+          phonesUnavailable = row.unavailable || {};
+          syncPhoneChoices();
+          UI.append(phonesHolder, [phonesRow.node, phonesWhy, phonesNote, el("p", { class: "muted small form-note" }, "The questions are a draft awaiting sign-off: until then only a rehearsal can use them, whatever the server allows for DRAFT scenarios. Preview content shows them as each side's phones will.")]);
+          syncPhones();
+          phonesCard.hidden = false;
+        }, function () { /* the form works without it */ });
         var error = el("div", { class: "notice is-error", role: "alert" });
         var submit = el("button", { type: "submit", class: "btn btn-primary" }, "Create session");
         var form = el("form", { class: "screen" }, [
@@ -3636,7 +4354,8 @@
             el("label", { class: "choice", for: "newRehearsal" }, [rehearsal, el("span", null, "Rehearsal: every export row is stamped rehearsal, so its data can never be taken for research data")]),
             el("p", { class: "muted small form-note", id: "newRehearsalNote" }, REHEARSAL_NOTE), timeScaleField], "newGroupScenario"),
           formGroup("Timing", [turnEngine.turnsNote, UI.field("Turn length (minutes)", minutes, { help: "The turn's only deadline. By default the sum of the steps' suggested minutes, so the turn ends at the end of the commit step." }), expiry.node, clockWarning, turnEngine.node], "newGroupTiming"),
-          formGroup("Who decides and channels", [el("p", { class: "muted small form-note" }, DECIDES_NOTE), UI.field("Group size (people per table)", groupSize), observerScope.node], "newGroupChannels"),
+          formGroup("Who decides and channels", [el("p", { class: "muted small form-note" }, DECIDES_NOTE), UI.field("Group size (people per table)", groupSize), phonesChoice.node, observerScope.node], "newGroupChannels"),
+          phonesCard,
           liveCard,
           el("details", { id: "newMore" }, [el("summary", null, "Advanced: the seed"), el("div", { class: "details-body" }, [UI.field("Seed (recorded; affects nothing yet)", seed)])]),
           error,
@@ -3649,7 +4368,7 @@
           var s = scenarios.filter(function (x) { return x.id === scenarioSelect.value; })[0];
           var sides = mode.value() === "lab" ? [groupSide.value] : scenarioSides(s).map(function (x) { return x.id; });
           var aiSettings = { autoRelease: autoRelease.checked, chat: chat.checked };
-          var sessionSettings = { observer_scope: observerScope.value(), rehearsal: rehearsal.checked };
+          var sessionSettings = { observer_scope: observerScope.value(), rehearsal: rehearsal.checked, poll_mode: phonesChoice.value() };
           if (rehearsal.checked) {
             var scale = Number(timeScale.value);
             if (!(scale >= 0.05 && scale <= 1)) { error.textContent = "The time scale must be a number from 0.05 to 1."; submit.disabled = false; timeScale.focus(); return; }
@@ -3664,6 +4383,8 @@
           var te = turnEngine.read();
           if (te.error) { error.textContent = te.error; submit.disabled = false; return; }
           Object.assign(sessionSettings, te.value);
+          // A set of private questions replaces the confidence poll (the server refuses both together).
+          if (phonesRow && phonesRow.value() !== "off") { sessionSettings.phone_windows = phonesRow.value(); sessionSettings.poll_mode = "off"; }
           if (condition.value() === "C" || mode.value() === "lab") {
             for (var i = 0; i < liveControls.fields.length; i++) {
               var f = liveControls.fields[i];
@@ -3677,7 +4398,7 @@
             scenarioId: scenarioSelect.value, condition: condition.value(), mode: mode.value(), sides: sides,
             timer: { turnMinutes: Number(minutes.value) || 26, expiry: expiry.value() },
             ai: aiSettings, assistant: aiSettings,
-            seed: seed.value.trim(), label: label.value.trim(), groupSize: Number(groupSize.value) || 6,
+            seed: seed.value.trim(), label: label.value.trim(), groupSize: Number(groupSize.value) || 8,
             settings: sessionSettings
           }).then(function (session) {
             navigate("console/session/" + encodeURIComponent(session.id));
@@ -3837,6 +4558,13 @@
     return warning;
   }
 
+  // Release 4 (main screen first, A9): the New session and New run forms' one choice for phones. Follow
+  // only (poll_mode off, the default) or follow and answer the two confidence questions each turn
+  // (individual). The scribe's poll and the private answers stay where they were (Settings; the card above).
+  function phonesChoiceRow(name) {
+    return radioRow(name, "Phones", [{ value: "off", label: "Follow only: each phone shows the group's key information; the group records on its main screen (default)" }, { value: "individual", label: "Follow, and answer two questions each turn on the phone" }], "off");
+  }
+
   function radioRow(name, legend, options, initial) {
     var group = el("fieldset", { class: "choices" }, [el("legend", null, legend)]);
     var listeners = [];
@@ -3943,6 +4671,8 @@
         ai: el("div", { class: "screen" }), live: el("div", { class: "card", id: "liveSystem" }), fallbacks: el("div", { class: "card", id: "modelFallbacks" }),
         // WP5b (lab/control.js): the live strip, the team devices, notices, the poll's returns and the debrief reveal.
         liveStrip: el("div", { class: "card", id: "consoleLive" }), devices: el("div", { class: "card", id: "consoleDevices" }), notices: el("div", { class: "card", id: "consoleNotices" }),
+        // Private answers on phones (stage 3, lab/control.js): only in a session that uses them.
+        phones: el("div", { class: "card", id: "consolePhones", hidden: true }),
         polls: el("div", { class: "card", id: "consolePolls" }), reveal: el("div", { class: "card", id: "consoleReveal" }),
         adversary: el("div", { class: "screen" }), transcripts: el("div", { class: "side-cols" }),
         survey: el("div", { class: "card" }), settings: el("div", { class: "card" }), exports: el("div", { class: "card" }), close: el("div", { class: "card" }), debrief: el("div"),
@@ -3953,7 +4683,7 @@
       };
       // "All controls": the sections in the order the page has always had.
       var allOrder = [
-        ["Live", ["liveStrip"]], ["Codes and links", ["codes"]], ["Team devices", ["devices"]], ["Stage", ["stage"]], ["Steps", ["steps"]], ["Timer", ["timer"]],
+        ["Live", ["liveStrip"]], ["Codes and links", ["codes"]], ["Team devices", ["devices"]], ["Phones", ["phones"]], ["Stage", ["stage"]], ["Steps", ["steps"]], ["Timer", ["timer"]],
         ["Hotline", ["hotline"]], ["Questions and requests", ["queue", "answered"]], ["Live drafts", ["drafts"]], ["Confidence poll", ["polls"]], ["Inject", ["inject"]],
         ["Notices", ["notices"]], ["Branch", ["branch"]], ["Adjudication", ["adjudication"]], ["Claims", ["claims"]], ["Assessment shifts", ["shifts"]], ["AI review", ["ai"]],
         ["Live system", ["live"]], ["Model fallbacks", ["fallbacks"]], ["Adversary move", ["adversary"]], ["Assistant transcripts", ["transcripts"]], ["Survey", ["survey"]],
@@ -3961,7 +4691,8 @@
       ];
       var allNodes = [];
       allOrder.forEach(function (sec) {
-        if (sec[0]) allNodes.push(el("h2", { class: "section-head" }, sec[0]));
+        // Private answers on phones (stage 3): the Phones heading is shown only beside its card (lab/control.js).
+        if (sec[0]) allNodes.push(el("h2", { class: "section-head", id: sec[1][0] === "phones" ? "allHead-phones" : null, hidden: sec[1][0] === "phones" ? true : null }, sec[0]));
         sec[1].forEach(function (name) { allNodes.push(parts[name]); });
       });
       var allTop = el("div", { class: "console-all-top" });
@@ -4131,6 +4862,8 @@
     "ai.timeouts_s": { label: "Time limit per kind of call (seconds)" },
     "ai.chat_first_text_s": { label: "An answer with no text after this many seconds ends" },
     "ai.fallbacks": { label: "Another model may answer a declined call (the refusal fallback)", values: { "default": "Yes", off: "No: one model for every answer" } },
+    // Private answers on phones (stage 3, amendment 0.8).
+    phone_windows: { label: "Private answers on phones (replaces the confidence poll)", values: { off: "Off", smallest: "Two a turn", full: "Four a turn (rehearsals only for now)" } },
     "ai.speed": { label: "Model speed", values: { standard: "Standard", fast: "Fast (twice the price)" } },
     "ai.panel_wait_s": { label: "Seconds a team waits for a live panel before the scripted one is served" },
     "ai.scripted_only_sides": { label: "Sides on scripted content only (no model calls)" },
@@ -4162,14 +4895,16 @@
     // Team screens (16 December 2026).
     time_notices: { label: "Time notices from the platform to both sides (enabled; minutes before the end of each side's clock; second 0: one notice only)" },
     arrival_cues: { label: "When something reaches a team: a banner on its screens and a tone on its terminal", values: { on: "Banner and one short tone on the team's terminal", silent: "Banner only, no tone", off: "Neither (sessions before 16 December 2026)" } },
-    practice_card: { label: "A try-the-controls card on the onboarding screen (nothing typed in it is saved or sent)" }
+    practice_card: { label: "A try-the-controls card on the onboarding screen (nothing typed in it is saved or sent)" },
+    // Release 4 (main screen first): the Recorder.
+    recorder: { label: "Recorder: one person at each table records what the group decides on its main screen; the submit asks \u201cAgreed by everyone?\u201d", values: { named: "Named", off: "Off" } }
   };
   // Console simplification (16 December 2026): the Settings card's groups in the Run view, in the order of
   // the New session form's headings. A setting the server adds later falls under "Other settings".
   var SETTING_GROUPS = [
-    ["The session and observers", ["rehearsal", "time_scale", "observer_scope", "writer_device", "follower_view", "follower_sees_questions", "seat_binding", "onboarding", "practice_card", "arrival_cues", "poll_mode", "counterfactual_rerun"]],
+    ["The session and observers", ["rehearsal", "time_scale", "observer_scope", "writer_device", "follower_view", "follower_sees_questions", "seat_binding", "onboarding", "practice_card", "arrival_cues", "poll_mode", "phone_windows", "counterfactual_rerun"]],
     ["Timing", ["turns", "turn_minutes_by_turn", "step_minutes", "steps_by_turn", "timer_autostart", "time_notices", "on_timeout", "timeout_extend_minutes", "reopen_play"]],
-    ["Who decides and channels", ["authority", "december_fields", "main_reason_required", "statement_rule", "statement_tone_step", "covert_rung_label", "hotline", "rfi_per_scenario", "rfi_scope", "third_party_enabled"]],
+    ["Who decides and channels", ["recorder", "authority", "december_fields", "main_reason_required", "statement_rule", "statement_tone_step", "covert_rung_label", "hotline", "rfi_per_scenario", "rfi_scope", "third_party_enabled"]],
     ["The live system", ["assessment_mode", "dss_register"]]
   ];
   function settingGroupOf(key) {
@@ -4563,6 +5298,7 @@
     // poll's returns and the debrief reveal (lab/control.js).
     controlUI().liveStrip(ctx, s);
     controlUI().devices(ctx, s);
+    controlUI().phones(ctx, s);
     controlUI().notices(ctx, s, groupSides);
     controlUI().polls(ctx, s);
     controlUI().reveal(ctx, s);
@@ -6067,6 +6803,48 @@
   // WP5 review fixes: #console/preview/<scenario>/<session> prints that session's own pack (its
   // condition, its pinned scenario, its settings); without a session, a new session's defaults in the
   // chosen condition (A, B, or C, which differ in the quick guide: only C offers questions to a system).
+  // Private answers on phones (stage 3, amendment 0.7): each set of questions (full.phoneWindows, the
+  // server's words) per side, each window with its lead-ins, the line above the situation, its button, the
+  // line on the team's screen and its items with their options, as a phone of that side will read them.
+  // The facilitators' only; the wording is marked DRAFT while the file is.
+  var SET_WORDS = { smallest: "Two a turn", full: "Four a turn" };
+  var PLACE_WORDS = { after_situation: "After the situation", after_assessment: "Below the assessment, after its button", top: "At the top of the phone" };
+  function previewWindows(full) {
+    var wrap = el("section", { class: "card preview-windows" }, [el("h2", null, "Private answers on phones")]);
+    full.phoneWindows.forEach(function (set) {
+      var card = el("div", { class: "preview-window-set", "data-set": set.set }, [
+        el("h3", null, (SET_WORDS[set.set] || set.set) + " · version " + (set.version || "?")),
+        set.draft ? el("p", { class: "notice is-error preview-windows-draft" }, "DRAFT: every question, option, lead-in, button and line below awaits sign-off by the principal investigator, the wargaming lead and the ethics reviewers.") : el("p", { class: "muted" }, "Signed off (" + (set.status || "") + ")."),
+        // Fix S8: a set this scenario cannot use is named, with the server's reason, and not drawn.
+        set.unavailable ? el("p", { class: "notice preview-windows-unavailable" }, set.unavailable) : null
+      ]);
+      Object.keys(set.sides || {}).forEach(function (side) {
+        var sideBox = el("div", { class: "preview-window-side", "data-side": side }, [el("h4", null, (full.sides[side] || {}).name || side)]);
+        (set.sides[side] || []).forEach(function (w) {
+          var items = el("ol", { class: "preview-window-items" }, (w.items || []).map(function (it) {
+            var opts = (it.options || []).map(function (o) { return (it.kind === "ladder" ? o.rung + " · " : "") + (o.label || ""); });
+            var scale = it.kind === "slider" ? " (" + it.min + " to " + it.max + (it.minLabel || it.maxLabel ? ": " + (it.minLabel || "") + " … " + (it.maxLabel || "") : "") + ")" : "";
+            return el("li", { "data-item": it.id }, [el("span", null, (it.text || "") + scale + (it.fromTurn ? " (from Turn " + it.fromTurn + ")" : "")), opts.length ? UI.list(opts) : null]);
+          }));
+          sideBox.appendChild(el("div", { class: "card is-quiet preview-window", "data-window": w.id }, [
+            el("p", null, [el("strong", { class: "mono" }, w.id), " · " + (PLACE_WORDS[w.place] || w.place)]),
+            el("dl", { class: "pairs" }, [
+              el("dt", null, "Lead-in, Turn 1"), el("dd", null, w.leadIn.first || "—"),
+              el("dt", null, "Lead-in, later turns"), el("dd", null, w.leadIn.later || "—"),
+              w.top ? el("dt", null, "Line above the situation") : null, w.top ? el("dd", null, w.top) : null,
+              w.button ? el("dt", null, "Button") : null, w.button ? el("dd", null, w.button) : null,
+              w.terminal ? el("dt", null, "Line on the team's screen") : null, w.terminal ? el("dd", null, w.terminal) : null
+            ]),
+            items
+          ]));
+        });
+        card.appendChild(sideBox);
+      });
+      wrap.appendChild(card);
+    });
+    return wrap;
+  }
+
   function renderConsolePreview(scenarioId, sessionId) {
     setPoll(null);
     show("console:preview:" + (scenarioId || "") + ":" + (sessionId || ""), function (root) {
@@ -6089,8 +6867,12 @@
       var controls = el("div", { class: "card no-print preview-controls" }, [variant.node, sideHolder, el("div", { class: "actions" }, [printPack, printSheet]), note]);
       var packHolder = el("div", { class: "screen" });
       var sheetHolder = el("div", { class: "screen" });
+      // Private answers on phones (stage 3, amendment 0.7): the questions as each side's phones will read
+      // them, for the facilitators (never part of the participant pack).
+      var windowsHolder = el("div", { class: "screen no-print", id: "previewWindows" });
       holder.appendChild(controls);
       holder.appendChild(packHolder);
+      holder.appendChild(windowsHolder);
       holder.appendChild(sheetHolder);
       printPack.addEventListener("click", function () { printPart("pack"); });
       printSheet.addEventListener("click", function () { printPart("facilitator"); });
@@ -6105,7 +6887,7 @@
         packHolder.appendChild(participantPack(full, side));
       }
       function load(condition) {
-        UI.clear(packHolder); UI.clear(sheetHolder); UI.clear(sideHolder);
+        UI.clear(packHolder); UI.clear(sheetHolder); UI.clear(sideHolder); UI.clear(windowsHolder);
         packHolder.appendChild(el("p", { class: "muted" }, "Loading."));
         api("GET", "/api/scenarios/" + encodeURIComponent(scenarioId) + "/full?" + (sessionId ? "session=" + encodeURIComponent(sessionId) : "condition=" + encodeURIComponent(condition))).then(function (loaded) {
           full = loaded;
@@ -6116,6 +6898,7 @@
           sideHolder.appendChild(sideRow.node);
           note.textContent = full.survey ? "" : "The baseline and survey forms are not served by this preview; print them separately.";
           renderPack();
+          if (full.phoneWindows && full.phoneWindows.length) windowsHolder.appendChild(previewWindows(full));
           sheetHolder.appendChild(facilitatorSheet(full));
         }, function (err) { UI.clear(packHolder); packHolder.appendChild(el("div", { class: "notice is-error" }, "Could not load: " + err.message)); });
       }
@@ -6651,6 +7434,12 @@
       history.replaceState(null, "", location.pathname + location.search + cleanHash);
       store.remove("closed");
       if (after === "p") {
+        // Release 4 (B4): the same code scanned again on a phone that kept its sign-in comes back on it (its
+        // own table number); any other code signs the phone out of the kept one first.
+        // Final read (PH-A, PH-B): a signed-in tab that scans its own code again stays where it is, also when a tab
+        // of another code has since become the one the browser keeps.
+        if (!auth.token() || !auth.participant()) { if (phoneKeep.usable(code)) return renderPhoneReturn(code); }
+        else if ((phoneKeep.read() && phoneKeep.check(code) === (phoneKeep.read() || {}).check && auth.token() === phoneKeep.read().token) || phoneKeep.check(code) === store.get("phoneCheck")) return renderParticipant(parseHash("#p"));
         auth.signOut();
         gateWith(code, "p").catch(function (err) { renderGate({ participant: true, message: gateErrorText(err) }); });
         return;

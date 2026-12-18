@@ -564,12 +564,15 @@
       var note = el("p", { class: "muted", role: "status" });
       var list = el("div", { class: "chan-list dissent-list" });
       var cur = me;
-      var button = UI.confirmButton(def.label || "Record a dissent", "Record this dissent against the group's decision for Turn " + turn + "? It cannot be withdrawn.", function () {
+      // send(): records what the box holds (POST /api/me/dissent). It is the card's own button's action, and
+      // Review's Submit calls it first when the box holds unsent text (release 4, review S1), so a dissent
+      // typed on Review is recorded with the group's advice. The promise rejects with the line shown.
+      function send() {
         var text = input.value.trim();
-        if (!text) { note.textContent = "Write the dissent first."; return; }
-        if (UI.wordCount(text) > max) { note.textContent = "The dissent is over " + max + " words."; return; }
+        if (!text) { note.textContent = "Write the dissent first."; return Promise.reject(new Error(note.textContent)); }
+        if (UI.wordCount(text) > max) { note.textContent = "The dissent is over " + max + " words."; return Promise.reject(new Error(note.textContent)); }
         button.setDisabled(true);
-        api("POST", "/api/me/dissent", { turn: turn, text: text }).then(function (res) {
+        return api("POST", "/api/me/dissent", { turn: turn, text: text }).then(function (res) {
           clear();
           countLine(count, "", max);
           note.textContent = "Dissent recorded.";
@@ -581,7 +584,11 @@
         }, function (err) {
           button.setDisabled(false);
           note.textContent = err.code === "statements_released" ? "The report-back for this turn is out, so no dissent can be recorded for it now." : "Could not record the dissent: " + err.message;
+          throw new Error(note.textContent);
         });
+      }
+      var button = UI.confirmButton(def.label || "Record a dissent", "Record this dissent against the group's decision for Turn " + turn + "? It cannot be withdrawn.", function () {
+        send().catch(function () {});
       }, { class: "btn-quiet" });
       var node = el("section", { class: "card dissent-card", "aria-label": def.label || "Record a dissent" }, [
         el("h2", null, def.label || "Record a dissent"),
@@ -606,7 +613,11 @@
         items.forEach(function (d) { list.appendChild(el("div", { class: "msg is-user chan-msg", "data-dissent": d.id || null }, [el("span", { class: "msg-role" }, "Dissent · " + clock(d.t)), UI.paras(d.text)])); });
       }
       update(me);
-      return { node: node, update: update };
+      return {
+        node: node, update: update, send: send,
+        pending: function () { return input.value.trim(); },
+        tooLong: function () { return UI.wordCount(input.value.trim()) > max ? "The dissent is over " + max + " words." : ""; }
+      };
     }
 
     // ------------------------------------------------------------------ read-only follow views
@@ -655,16 +666,23 @@
     function followPanel() {
       var node = el("div", { class: "follow-panel" });
       var last = null;
+      var openedTurn = null;
       function keyOf(d) { return (d.getAttribute("data-section") || "") + "|" + (d.getAttribute("data-turn") || ""); }
       return {
         node: node,
-        set: function (data) {
+        // Release 4 (B3; the audit's F6): opts.openTurn (a phone, once a turn's report-back is published): the
+        // first time that turn is given, its report-back and the Report-backs section are drawn open. These
+        // folds log nothing when opened.
+        set: function (data, opts) {
+          var openTurn = opts && opts.openTurn ? String(opts.openTurn) : null;
           var json = JSON.stringify(data);
-          if (json === last) return;
+          if (json === last && openTurn === openedTurn) return;
           var firstDraw = last === null;
           last = json;
           var open = {};
           Array.prototype.forEach.call(node.querySelectorAll("details"), function (d) { open[keyOf(d)] = d.open; });
+          if (openTurn && openTurn !== openedTurn) { open["follow-reportbacks|"] = true; open["|" + openTurn] = true; firstDraw = false; }
+          openedTurn = openTurn;
           UI.clear(node);
           node.appendChild(followView(data));
           if (!firstDraw) Array.prototype.forEach.call(node.querySelectorAll("details"), function (d) { if (Object.prototype.hasOwnProperty.call(open, keyOf(d))) d.open = open[keyOf(d)]; });
@@ -679,7 +697,11 @@
       return { reportBacks: me.statementsReleased || {}, inbox: ch.hotline.inbox || [], requests: ch.requests, notices: ch.notices, injects: injectsOf(me), verifications: verificationsOf(me), otherName: otherNameOf(me), logAs: me.seat ? "phone" : "team" };
     }
 
+    // Part C (C4): a tab given another team's or another session's code forgets what was typed here (app.js forgetTab).
+    function forget() { typed = {}; counterOpen = {}; announced = {}; }
+
     return {
+      forget: forget,
       injectTag: injectTag,
       noteDetail: noteDetail,
       clock: clock,
