@@ -1,7 +1,8 @@
 /* ============================================================
    TIN PROPHET (sealed research lab) — lab.css
    Tokens copied from site.css so the lab reads as one family with the hub.
-   A quiet instrument: no overlay, no scanlines, no sound, no gauges.
+   A quiet instrument: no overlay, no scanlines, no gauges; one short tone on a team's terminal when
+   something arrives (team screens, 16 December 2026; setting arrival_cues), and nothing else makes a sound.
    ============================================================ */
 
 :root {
@@ -28,12 +29,15 @@
   --teal: #5aa8b0;
 
   /* type scale */
-  --text-xs: clamp(0.72rem, 0.68rem + 0.2vw, 0.8rem);
-  --text-sm: clamp(0.8rem, 0.76rem + 0.25vw, 0.9rem);
-  --text-base: clamp(0.98rem, 0.93rem + 0.25vw, 1.08rem);
-  --text-lg: clamp(1.15rem, 1.05rem + 0.6vw, 1.45rem);
-  --text-xl: clamp(1.5rem, 1.2rem + 1.4vw, 2.2rem);
-  --text-2xl: clamp(2rem, 1.3rem + 2.6vw, 3.2rem);
+  /* --scale (release 4, B1): 1 at Standard; the text sizes of a team's screen raise it with the root size, so
+     the part of each size that follows the window's width grows with the rest. */
+  --scale: 1;
+  --text-xs: clamp(0.72rem, 0.68rem + 0.2vw * var(--scale), 0.8rem);
+  --text-sm: clamp(0.8rem, 0.76rem + 0.25vw * var(--scale), 0.9rem);
+  --text-base: clamp(0.98rem, 0.93rem + 0.25vw * var(--scale), 1.08rem);
+  --text-lg: clamp(1.15rem, 1.05rem + 0.6vw * var(--scale), 1.45rem);
+  --text-xl: clamp(1.5rem, 1.2rem + 1.4vw * var(--scale), 2.2rem);
+  --text-2xl: clamp(2rem, 1.3rem + 2.6vw * var(--scale), 3.2rem);
 
   /* spacing */
   --space-1: 0.25rem; --space-2: 0.5rem; --space-3: 0.75rem;
@@ -286,6 +290,20 @@ input[type="range"] { width: 100%; accent-color: var(--amber); min-height: 32px;
 output { font-family: var(--font-mono); font-variant-numeric: tabular-nums; min-width: 5.5ch; text-align: right; color: var(--text); }
 output.is-unset { color: var(--text-faint); }
 .range-row.has-number { grid-template-columns: 1fr auto auto; }
+/* Every slider of the lab (release 3, round 4): the lab's own code takes the pointer (app.js, rangeField,
+   takePointer); the browser's slider only draws the thumb and serves the keyboard and screen readers. The row
+   leaves the browser to scroll the page for an up-or-down swipe (plain pan-y: WebKit keeps its own guard
+   against sideways swipes only then), and a long press on it starts no selection or callout. No rule may set
+   pointer-events on a part of the slider inside such a row. The thumb is pinned to 16 by 16 px, the width the
+   code maps with, where a browser honours it (WebKit; Blink draws 16 whatever is written). The value keeps
+   the width of "Not set" (seven characters of a fixed-width font), so the slider is as wide before it is set
+   as after. */
+.range-row.owns-touch { touch-action: pan-y; -webkit-tap-highlight-color: transparent; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+.range-row.owns-touch input[type="number"] { -webkit-user-select: text; user-select: text; -webkit-touch-callout: default; }
+.range-row.owns-touch input[type="range"] { pointer-events: none; }
+.range-row.owns-touch input[type="range"]::-webkit-slider-thumb { width: 16px; height: 16px; }
+.range-row.owns-touch input[type="range"]::-moz-range-thumb { width: 16px; height: 16px; }
+.range-row.owns-touch output { min-width: 7ch; }
 /* The typed-value field beside a slider, and the per-cent figures on the console's review card. */
 input[type="number"].range-number, input[type="number"].pct-input {
   width: 7.5ch;
@@ -303,6 +321,7 @@ input[type="number"].range-number, input[type="number"].pct-input {
 .choice input { margin-top: 5px; flex: 0 0 auto; accent-color: var(--amber); }
 .choice span { overflow-wrap: anywhere; }
 .choice.is-checked { border-color: var(--amber-dim); background: var(--panel-2); }
+.choice.is-disabled { opacity: 0.55; cursor: not-allowed; }
 
 /* three-way segmented control (radios) */
 .segmented { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0; border: 1px solid var(--line-strong); border-radius: var(--radius-sm); overflow: hidden; }
@@ -406,6 +425,9 @@ input[type="number"].range-number, input[type="number"].pct-input {
 .pathways { display: grid; gap: 4px; }
 .pathways .pathway { display: grid; grid-template-columns: 1fr auto; gap: 4px 12px; align-items: baseline; padding: 6px 0; border-bottom: 1px solid var(--line); font-size: var(--text-sm); }
 .pathways .pathway:last-child { border-bottom: 0; }
+/* Reading load (16 December 2026): on a phone of 390 px a de-escalatory pathway's figures (with its window of
+   effectiveness) are wider than the card; they wrap under the label there instead of widening the page. */
+@media (max-width: 420px) { .pathways .pathway { grid-template-columns: minmax(0, 1fr); } .pathways .pathway-figures { white-space: normal; } }
 .pathways .pathway-figures { font-family: var(--font-mono); font-size: 0.74rem; color: var(--text-muted); white-space: nowrap; }
 
 details { border: 1px solid var(--line); border-radius: var(--radius-sm); padding: 0; }
@@ -414,6 +436,18 @@ details > summary::-webkit-details-marker { display: none; }
 details > summary::before { content: "+ "; }
 details[open] > summary::before { content: "− "; }
 details > .details-body { padding: 4px 12px 12px; display: grid; gap: var(--space-2); }
+
+/* Reading load (16 December 2026): a fold, closed by default: the brief's and the card's More detail,
+   the full text behind an evidence item, the rest of a note. Quiet, so the essentials above it lead. */
+.more-detail { min-width: 0; }
+.more-detail > .details-body { gap: var(--space-3); }
+.evidence-detail, .note-detail { border: 0; margin-top: 2px; }
+.evidence-detail > summary, .note-detail > summary { padding: 4px 0; }
+.evidence-detail > .details-body, .note-detail > .details-body { padding: 0 0 6px; color: var(--text-muted); }
+.shared-context { color: var(--text); }
+/* The link under the step bar to the step's action when it is below the first screen. */
+.step-skip { display: inline-block; justify-self: start; font-size: var(--text-sm); color: var(--amber-hi); text-decoration: underline; text-underline-offset: 3px; }
+.step-skip[hidden] { display: none; }
 
 /* WP2b: the recommendation and the evidence list of a panel; the reasoning's "being prepared" note */
 .panel-extra { display: grid; gap: var(--space-2); padding-top: var(--space-3); border-top: 1px solid var(--line); }
@@ -674,6 +708,11 @@ h1[tabindex="-1"]:focus { outline: none; }   /* focus is moved to the heading fo
 .rung-picker .choice { align-items: baseline; }
 .rung-picker .rung-n { font-family: var(--font-mono); font-size: 0.8rem; color: var(--text-muted); min-width: 1.4ch; }
 .rung-note { margin: 0; font-size: var(--text-sm); color: var(--text-muted); }
+/* Team screen (B1): the line a covert rung carries, under its label. */
+.rung-picker .rung-text { min-width: 0; }
+.rung-covert { display: block; font-size: var(--text-sm); color: var(--text-muted); }
+/* Team screen (B2): the statement's tone, asked with the statement. */
+.statement-tone { margin-top: var(--space-3); }
 .rung-note.is-custom { color: var(--amber); }
 .levers-list { display: grid; gap: var(--space-3); min-width: 0; }
 .authority-line { margin: 0; }
@@ -731,6 +770,19 @@ fieldset.plain-fieldset { gap: var(--space-3); }
 .broadcast { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; border: 1px solid var(--amber-dim); border-left: 3px solid var(--amber); background: var(--panel); padding: var(--space-3) var(--space-4); min-width: 0; }
 .broadcast-text { flex: 1 1 16rem; margin: 0; color: var(--heading); font-weight: 600; }
 .writer-line { margin: 0; }
+/* Team screens (16 December 2026): the platform's time notice (B1), the arrival banner (B2) and the
+   try-the-controls card (B3). The banner never takes a click (pointer-events: none) and keeps clear of
+   the field in focus and the screen's main buttons (participants.js arrivalCues: top, bottom or inline). */
+.time-notice { margin: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; border: 1px solid var(--amber-dim); border-left: 3px solid var(--amber); background: var(--panel); padding: var(--space-2) var(--space-4); color: var(--heading); font-weight: 600; }
+.arrival-cue { position: fixed; left: 50%; transform: translateX(-50%); z-index: 40; width: max-content; max-width: min(40rem, calc(100vw - 2 * var(--gutter))); display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; border: 1px solid var(--teal); border-left: 4px solid var(--teal); background: var(--panel-raised); color: var(--heading); padding: var(--space-3) var(--space-4); box-shadow: 0 6px 24px rgba(0, 0, 0, 0.5); pointer-events: none; font-weight: 600; }
+.arrival-cue.at-top { top: var(--space-2); bottom: auto; }
+.arrival-cue.at-bottom { bottom: var(--space-2); top: auto; }
+.arrival-cue.is-inline { position: static; transform: none; width: auto; max-width: none; box-shadow: none; }
+.arrival-cue[hidden] { display: none; }
+.arrival-cue-slot:empty { display: none; }
+.practice-card { display: grid; gap: var(--space-3); }
+.practice-card fieldset { margin: 0; }
+.practice-result:empty { display: none; }
 .materials { display: grid; gap: var(--space-2); }
 .materials-buttons { display: flex; flex-wrap: wrap; gap: 8px; }
 .material-button.is-open { border-color: var(--amber); color: var(--amber); }
@@ -810,3 +862,170 @@ body.projector-page h1 { font-size: clamp(1.8rem, 1.2rem + 1.6vw, 3rem); }
 
 /* Release review fixes (R-13): a section the projector scrolls to stops below the sticky top bar. */
 .proj-turn, .proj-claims { scroll-margin-top: 5rem; }
+
+/* Console simplification (16 December 2026): the Run view of the session page (lab/console-run.js). */
+.view-switch { gap: 8px; }
+.view-switch .view-hint { flex: 1 1 18rem; min-width: 0; }
+.view-switch .btn[aria-pressed="true"] { cursor: default; }
+.console-run, .console-all { min-width: 0; }
+.run-strip { gap: var(--space-2); padding: var(--space-4); }
+.run-strip-head { display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: baseline; }
+.run-strip-head h1 { font-size: var(--text-lg); margin: 0; }
+.run-strip-clock { display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: center; }
+.run-strip-clock p { margin: 0; }
+.run-sides { list-style: none; display: grid; gap: 2px; padding: 0; margin: 0; font-size: var(--text-sm); }
+.run-sides li { overflow-wrap: anywhere; }
+.run-sides li.is-warn { color: var(--amber-hi); }
+.run-next { border-left: 3px solid var(--amber); gap: var(--space-2); padding: var(--space-4); }
+.run-next .btn-next { font-size: 0.8rem; min-height: 46px; padding: 10px 20px; }
+.run-next-text { margin: 0; max-width: 80ch; }
+.run-inplace { border-left: 3px solid var(--amber-dim); padding-left: var(--space-3); }
+.run-needs { border-left: 3px solid var(--red); gap: var(--space-2); padding: var(--space-4); }
+.run-needs .section-head { margin-top: 0; color: var(--red); }
+.run-needs-list { list-style: none; display: grid; gap: 6px; padding: 0; margin: 0; }
+.run-needs-list li { overflow-wrap: anywhere; }
+/* Console polish (D7): the tabs are one row that scrolls sideways; an end cut off is shaded (data-cut). */
+.run-tabs-scroll { overflow-x: auto; overflow-y: hidden; scrollbar-width: thin; border-bottom: 1px solid var(--line-strong); position: relative; }
+.run-tabs-scroll[data-cut~="start"] { -webkit-mask-image: linear-gradient(to right, transparent 0, #000 28px); mask-image: linear-gradient(to right, transparent 0, #000 28px); }
+.run-tabs-scroll[data-cut~="end"] { -webkit-mask-image: linear-gradient(to left, transparent 0, #000 28px); mask-image: linear-gradient(to left, transparent 0, #000 28px); }
+.run-tabs-scroll[data-cut="start end"] { -webkit-mask-image: linear-gradient(to right, transparent 0, #000 28px, #000 calc(100% - 28px), transparent 100%); mask-image: linear-gradient(to right, transparent 0, #000 28px, #000 calc(100% - 28px), transparent 100%); }
+.run-tabs { display: flex; flex-wrap: nowrap; gap: 4px; padding-bottom: 4px; width: max-content; min-width: 100%; }
+.run-tab { white-space: nowrap; flex: 0 0 auto; }
+.run-tabs-wrap { scroll-margin-top: 5.5rem; }
+.run-banner { border: 1px solid var(--red); border-left-width: 3px; border-radius: var(--radius-sm); padding: var(--space-3) var(--space-4); display: grid; gap: 4px; }
+.run-banner p { margin: 0; }
+.run-sides-fold > summary { cursor: pointer; font-size: var(--text-sm); }
+.run-sides-fold.is-warn > summary { color: var(--amber-hi); }
+.run-sides-fold > .run-sides { margin-top: 6px; }
+.adj-fold > summary { cursor: pointer; }
+/* Console polish (D1): a side's record line reads as a sentence, not as a mono label. */
+.adj-fold.adj-record > summary { font-family: var(--font-body); font-size: var(--text-sm); letter-spacing: 0; text-transform: none; color: var(--text); padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--radius-sm); }
+.adj-fold.adj-record[open] > summary { border-color: var(--line-strong); }
+.run-banner-short { display: none; }
+.adj-fold > .details-body { padding: 4px 0 8px; }
+.adj-record-line { font-size: var(--text-sm); }
+.adj-side-act { display: grid; gap: var(--space-2); }
+.run-tab { background: transparent; border: 1px solid var(--line); border-radius: var(--radius-sm); color: var(--text-muted); font: inherit; font-family: var(--font-mono); font-size: 0.72rem; letter-spacing: 0.1em; text-transform: uppercase; padding: 8px 12px; min-height: 38px; cursor: pointer; }
+.run-tab:hover { color: var(--text); border-color: var(--line-strong); }
+.run-tab[aria-selected="true"] { background: var(--panel-raised); color: var(--amber); border-color: var(--amber-dim); }
+.run-panels { margin-top: var(--space-4); }
+.run-panel { min-width: 0; }
+.run-fold > .screen, .run-settings-fold > .screen { padding: 4px 12px 12px; }
+.run-pointer { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; }
+.settings-groups { gap: var(--space-4); }
+.settings-group { display: grid; gap: var(--space-2); }
+.settings-group > h3 { border-bottom: 1px solid var(--line); padding-bottom: 4px; }
+.section-head[tabindex="-1"]:focus { outline: none; }
+.section-head, .run-strip, .run-needs, .run-next { scroll-margin-top: 5.5rem; }
+.earlier-turn > .side-cols { padding: 4px 12px 12px; }
+/* The New session and New run forms' groups (console simplification). */
+.form-group > h2 { margin: 0; }
+.form-group .form-note { margin: 0; }
+@media (max-width: 600px) { .run-tab { padding: 6px 8px; font-size: 0.66rem; } .run-next .btn-next { width: 100%; } .view-switch .view-hint { display: none; } .run-strip, .run-next { padding: var(--space-3); }
+  /* Console polish (D7): on a narrow window the session page drops its kicker (the top bar says Facilitator). */
+  .console-session > .kicker, .console-session > .console-all-top:empty, .run-next > .kicker { display: none; }
+  .console-session, .console-session > .console-views, .console-run { gap: var(--space-3); } .console-session .console-nav { gap: 6px 12px; } .run-banner .run-banner-more, .run-banner .run-banner-long { display: none; } .run-banner .run-banner-short { display: inline; } .run-banner { padding: var(--space-2) var(--space-3); } }
+.run-tabs-wrap, .run-tabs-scroll { min-width: 0; max-width: 100%; }
+/* Private answers on phones (stage 3): the phone's own questions, the line above the situation, and the
+   served line on the team's screens. */
+.window-card { border-left: 3px solid var(--amber); }
+.window-slot { display: grid; gap: var(--space-3); }
+.window-lead { font-weight: 600; }
+.window-ends { display: flex; justify-content: space-between; gap: 12px; font-size: var(--text-sm); }
+.window-card .rung-number { display: inline-block; min-width: 1.4em; font-weight: 600; }
+.window-recorded { margin: 0; font-weight: 600; }
+/* Fix S3: a question's slider takes the card's full width, with the number box below it; until it is set,
+   no thumb is drawn, so a first tap anywhere sets it. */
+.window-item .range-row.has-number { grid-template-columns: 1fr auto; }
+.window-item .range-row.has-number .range-number { grid-column: 1 / -1; justify-self: start; }
+.window-item .range-row.is-unset input[type="range"]::-webkit-slider-thumb { opacity: 0; }
+.window-item .range-row.is-unset input[type="range"]::-moz-range-thumb { opacity: 0; }
+.window-left { margin: 0; font-size: var(--text-sm); }
+.window-top-line, .phone-line { border-left: 3px solid var(--amber); }
+
+/* Release 4 (main screen first, A1, A4, A5, A10): the Recorder's line in the bar, its card, the agreed
+   choice on Review and the missing items as links. */
+.recorder-bar { margin: 0; font-size: 0.95rem; }
+.recorder-bar-main { letter-spacing: 0.02em; }
+.recorder-pick select { min-height: 2.75rem; }
+.agreed-card .recorder-card { margin-bottom: var(--space-3, 0.75rem); }
+.missing-links { margin: 0.25rem 0 0; padding-left: 1.25rem; }
+.missing-links a { text-decoration: underline; }
+
+/* ---------- Release 4 (main screen first, Part B): the room ----------
+   B1, text size on a team's screens (participants.js applyTextSize; the audit's F3): Standard is the page as before.
+   Large and Larger raise the root size, from which every size on the page is drawn, so everything scales together
+   and the assessment's parts keep their weight; the column widens with the text (55rem is 880 px at Standard), up
+   to the width of the screen. Phones and the console never take these classes. */
+html.text-large { font-size: 150%; --scale: 1.5; }
+html.text-larger { font-size: 200%; --scale: 2; }
+html.text-large, html.text-larger { --measure: 55rem; }
+/* The top bar keeps a compact line at the larger sizes: its labels grow less than the page (the turn clock still
+   grows), so the sticky bars do not take the screen. */
+html.text-large .topbar-inner { font-size: 0.55rem; padding-top: 6px; padding-bottom: 6px; }
+html.text-larger .topbar-inner { font-size: 0.45rem; padding-top: 4px; padding-bottom: 4px; }
+html.text-large .topbar-lockup, html.text-larger .topbar-lockup { height: 1.1rem; }
+html.text-large .terminal-page .topbar-timer { font-size: 1.25rem; }
+html.text-larger .terminal-page .topbar-timer { font-size: 1rem; }
+html.text-large .terminal-page .topbar-turnlabel, html.text-larger .terminal-page .topbar-turnlabel,
+html.text-large .topbar-step .topbar-step-left, html.text-larger .topbar-step .topbar-step-left { font-size: 0.6rem; }
+.materials { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.materials > .material-panel { flex: 1 1 100%; }
+.text-size { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-left: auto; }
+.text-size-label { font-family: var(--font-mono); font-size: 0.66rem; letter-spacing: 0.12em; text-transform: uppercase; color: var(--text-muted); }
+.text-size-button[aria-pressed="true"] { color: var(--amber); border-color: var(--amber); }
+
+/* B2, the step's main button in reach (the audit's F4): a bar at the foot of the screen holding only that button
+   (app.js turnFrame foot), sticky while the step is on screen. While a box has the focus (typing, the on-screen
+   keyboard up) it goes back into the page, so it never covers what is being typed. The heading and the step bar
+   share a line, and the gaps above the step's content are smaller. */
+.step-foot { position: sticky; bottom: 0; z-index: 4; display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 8px; margin: 0 calc(-1 * var(--gutter)); padding: 8px var(--gutter); background: var(--bg); border-top: 1px solid var(--line-strong); box-shadow: 0 -6px 16px rgba(0, 0, 0, 0.35); }
+.app:has(textarea:focus, input[type="text"]:focus, input[type="number"]:focus, select:focus) .step-foot { position: static; box-shadow: none; }
+.terminal-page .app { padding-top: var(--space-3); }
+.turn-frame > .kicker { margin-bottom: calc(-1 * var(--space-5) + 2px); }
+.frame-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 20px; }
+.frame-head > h1 { margin: 0; flex: 0 1 auto; }
+.frame-head > .stepbar { flex: 1 1 18rem; }
+.team-bar { gap: var(--space-1); padding-top: var(--space-2); }
+
+/* B2, 44 px targets on a touch screen (the audit's F10, the critic's list; any pointer that is coarse, so a
+   touch-screen laptop too). The top bar's links and the skip link grow their touch box without moving the page.
+   Each slider's own box grows to 44 px; the finger-to-value mapping reads only its width (app.js takePointer), so
+   it is unchanged. */
+@media (any-pointer: coarse) {
+  .btn-small, .btn-tag { min-height: 44px; }
+  details > summary { min-height: 44px; display: flex; align-items: center; flex-wrap: wrap; gap: 0 6px; }
+  details > summary::before { flex: none; }
+  .evidence-detail > summary, .note-detail > summary { padding: 4px 0; }
+  .segmented label { min-height: 44px; }
+  input[type="number"].range-number, input[type="number"].pct-input { min-height: 44px; }
+  input[type="range"] { min-height: 44px; }
+  .el-link, .tp-home { padding-top: 11px; padding-bottom: 11px; margin-top: -11px; margin-bottom: -11px; }
+  .step-skip { padding: 11px 0; margin: -11px 0; }
+}
+/* An empty part of the frame (no banner, no injects, no poll line) takes no gap. */
+.turn-frame > :empty { display: none; }
+/* While the foot bar is on the page, a control brought into view (the keyboard's Tab, a link to a field) stops
+   above it, not under it. */
+html:has(.step-foot:not([hidden])) { scroll-padding-bottom: 5.5rem; }
+/* B2 at the larger sizes: the furniture above the step (the bar's lines and buttons, the breadcrumb, the
+   heading and the step bar) grows less than the step's own content, so the first screen shows the content. The
+   step's content keeps its proportions. */
+html.text-large .recorder-bar { font-size: 0.7rem; }
+html.text-larger .recorder-bar { font-size: 0.55rem; }
+html.text-large .team-bar .writer-line { font-size: 0.6rem; }
+html.text-larger .team-bar .writer-line { font-size: 0.45rem; }
+/* Review fixes (S9): the sound and time notice line is furniture too: at Large and Larger it takes the
+   writer line's size, so it no longer reads larger than the MAIN SCREEN line or pushes the step down. */
+html.text-large .sound-off { font-size: 0.6rem; }
+html.text-larger .sound-off { font-size: 0.45rem; }
+html.text-large .team-bar .btn-small, html.text-large .text-size-label { font-size: 0.5rem; }
+html.text-larger .team-bar .btn-small, html.text-larger .text-size-label { font-size: 0.38rem; padding: 4px 10px; }
+html.text-large .turn-frame > .kicker { font-size: 0.55rem; }
+html.text-larger .turn-frame > .kicker { font-size: 0.42rem; }
+html.text-large .frame-head > h1 { font-size: 1.45rem; }
+html.text-larger .frame-head > h1 { font-size: 1.1rem; }
+html.text-large .frame-head > .stepbar { font-size: 0.5rem; }
+html.text-larger .frame-head > .stepbar { font-size: 0.4rem; }
+html.text-large .step-skip { font-size: 0.55rem; }
+html.text-larger .step-skip { font-size: 0.42rem; }

@@ -55,16 +55,133 @@
     token: function () { return store.get("token"); },
     role: function () { return store.get("role"); },
     participant: function () { return store.get("participant"); },
+    // Part C (C1 c): a new code, or signing out, discards every draft change still queued in this tab.
+    // Part C (C4): a code for another role, session or side than the last one this tab held also makes the
+    // tab forget everything it kept for the last one (forgetTab); the same code again keeps it.
     signIn: function (gate) {
+      clearDraftQueues();
+      var who = [gate.role || "", gate.session || "", gate.side || ""].join("|");
+      var last = store.get("who");
+      if (last !== null && last !== who) forgetTab();
+      // Final read (PH-A): the tab's own code is set again after this sign-in, and only on the phone route
+      // (phoneKeep.start); any other sign-in leaves the tab with none.
+      store.remove("phoneCheck");
+      store.set("who", who);
       store.set("token", gate.token);
       store.set("role", gate.role);
       if (gate.session) store.set("session", gate.session); else store.remove("session");
       if (gate.side) store.set("side", gate.side); else store.remove("side");
     },
     signOut: function () {
-      ["token", "role", "session", "side", "participant"].forEach(store.remove);
+      clearDraftQueues();
+      // Review fixes (PH-1): the phone's kept sign-in goes only with the tab that holds it (the same token); a
+      // tab of someone else in the same browser signing out leaves it to its owner.
+      var mine = phoneKeep.mine();
+      ["token", "role", "session", "side", "participant", "phoneCheck"].forEach(store.remove);
+      if (mine) phoneKeep.forget();
     }
   };
+
+  // Release 4 (main screen first, B4; the audit's F5, the critic's point on seat binding): a phone keeps its
+  // sign-in in this browser's localStorage too ("lab.phone"), so a tab that was closed, or the code scanned
+  // again, comes back on the same sign-in and so on its own table number, without Control. What is kept: the
+  // session token, the session, the side, the table number, a short check value of the code (not the code),
+  // and whether consent, the opening questions, the onboarding screen and the survey are done (marks only,
+  // never an answer). It lasts 12 hours from joining, and goes at once on the phone's own Sign out, when the
+  // session closes (the server answers 401) and when another code is entered. Control's Sign out does not list a
+  // phone (review S6): Control frees its table number, which a kept sign-in can take again (docs/run-sheet.md).
+  // Review fixes (PH-1): another tab or a private window of the same browser takes it only once its user says
+  // it is that table number (renderPhoneReturn). Only the phone route uses it: a
+  // team's screen keeps its sign-in in its own tab as before.
+  // Final read (PH-A): a tab writes the record only for its own code. It keeps its code's check value in its own
+  // sessionStorage ("lab.phoneCheck") from its sign-in on the phone route with a code (start) or from taking the
+  // kept sign-in (restore), and save() writes only while the record's check value is that one. The latest code
+  // joined in the browser is the one kept: start() replaces the record, and an older tab still open on another
+  // code goes on working in its own tab but no longer writes it. So a code is offered only a record that a tab of
+  // that code wrote. A tab that never signed in on the phone route (a team's screen, Control, an observer) has no
+  // check value of its own and never writes the record.
+  var PHONE_KEEP_MS = 12 * 60 * 60 * 1000;
+  var PHONE_MARKS = ["consent", "onboarding", "baseline", "survey"];
+  var phoneKeep = {
+    check: function (code) {
+      var s = String(code || "").toUpperCase().replace(/[^A-Z0-9]/g, ""), h = 2166136261;
+      for (var i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; }
+      // Review PH-7: 16 bits are enough to tell the same code from another, and say little of the code itself.
+      return ("000" + (h & 0xffff).toString(16)).slice(-4);
+    },
+    read: function () {
+      try {
+        var rec = JSON.parse(localStorage.getItem("lab.phone"));
+        if (!rec || !rec.token || !(rec.exp > Date.now())) { if (rec) localStorage.removeItem("lab.phone"); return null; }
+        return rec;
+      } catch (e) { return null; }
+    },
+    forget: function () { try { localStorage.removeItem("lab.phone"); } catch (e) { /* storage unavailable */ } },
+    // Review fixes (PH-1): whether this tab holds the kept sign-in (no record, or another tab's, is not mine).
+    mine: function () { try { var rec = JSON.parse(localStorage.getItem("lab.phone")); return !rec || !rec.token || rec.token === auth.token(); } catch (e) { return true; } },
+    // A tab whose user answered "I am someone else" keeps nothing in, and takes nothing from, the record.
+    declined: function () { return store.get("phoneKeepOff") === "1"; },
+    // After the phone's own sign-in (the code typed or scanned on the phone route).
+    start: function (code) {
+      store.set("phoneCheck", phoneKeep.check(code));
+      if (phoneKeep.declined()) return;
+      try { localStorage.setItem("lab.phone", JSON.stringify({ check: phoneKeep.check(code), exp: Date.now() + PHONE_KEEP_MS })); } catch (e) { return; }
+      phoneKeep.save();
+    },
+    // What this tab holds now, kept under the record started above (nothing is kept without one).
+    save: function () {
+      if (!isParticipantRoute() || auth.role() !== "group" || !auth.token() || phoneKeep.declined()) return;
+      try {
+        var rec = JSON.parse(localStorage.getItem("lab.phone"));
+        if (!rec || !rec.check || !(rec.exp > Date.now()) || rec.check !== store.get("phoneCheck")) return;
+        var next = { check: rec.check, exp: rec.exp, token: auth.token(), session: store.get("session"), side: store.get("side"), who: store.get("who"), participant: auth.participant() || null, done: {} };
+        if (next.participant) PHONE_MARKS.forEach(function (m) { if (store.get(participantKey(m))) next.done[m] = 1; });
+        var raw = JSON.stringify(next);
+        if (localStorage.getItem("lab.phone") !== raw) localStorage.setItem("lab.phone", raw);
+      } catch (e) { /* storage unavailable: the phone works as before, in this tab only */ }
+    },
+    // A tab with no sign-in of its own on the phone route takes the kept one; with a code (a scan), only when
+    // the code is the one it was kept for. Returns whether it did.
+    // Review fixes (PH-1): a tab takes the kept sign-in only once its user has said so (offer() below asks:
+    // "Continue as P1" or "I am someone else"), because every tab and private window of one browser shares it.
+    usable: function (code) {
+      if (phoneKeep.declined()) return null;
+      var rec = phoneKeep.read();
+      if (!rec) return null;
+      if (code && phoneKeep.check(code) !== rec.check) return null;
+      return rec;
+    },
+    restore: function (code) {
+      var rec = phoneKeep.usable(code);
+      if (!rec) return false;
+      store.set("phoneCheck", rec.check);
+      store.set("token", rec.token);
+      store.set("role", "group");
+      if (rec.session) store.set("session", rec.session);
+      if (rec.side) store.set("side", rec.side);
+      if (rec.who) store.set("who", rec.who);
+      if (rec.participant) {
+        store.set("participant", rec.participant);
+        Object.keys(rec.done || {}).forEach(function (m) { if (PHONE_MARKS.indexOf(m) >= 0) store.set(participantKey(m), "1"); });
+      }
+      return true;
+    }
+  };
+
+  // Part C (C4): every key this tab keeps under "lab." (the steps, the once-only event marks, the phone's own
+  // answers, the open sections, the console's tabs) and the boxes' text kept in memory, all of which belong to the
+  // code the tab held. Text a device could not save after writing moved ("unsaved.", keyed by session and side)
+  // is kept: it is shown only to its own team.
+  function forgetTab() {
+    try {
+      var keys = [];
+      for (var i = 0; i < sessionStorage.length; i++) { var k = sessionStorage.key(i); if (k && k.indexOf("lab.") === 0 && k.indexOf("lab.unsaved.") !== 0 && k !== "lab.phoneKeepOff") keys.push(k); }
+      keys.forEach(function (k) { sessionStorage.removeItem(k); });
+    } catch (e) { /* storage unavailable */ }
+    detailLogged = {};
+    if (team && team.forget) team.forget();
+    if (parts && parts.forgetReports) parts.forgetReports();
+  }
 
   // The server's clock as seen in the last response: used for the timer, never Date.now().
   var serverClock = { iso: null };
@@ -267,6 +384,8 @@
     // Release review fixes (R-11, R-15): a team terminal (often a TV across the room) has its own scale:
     // a large, labelled turn clock and the materials shown in full.
     document.body.classList.toggle("terminal-page", /^group:/.test(key));
+    // Release 4 (main screen first, B1): the text size this device keeps, on a team's screens only.
+    parts.applyTextSize();
     bar.show(/^(group:|p:(wait|survey|thanks|baseline))/.test(key));
     timer.clearListeners();
     var ctx = build(main) || {};
@@ -280,6 +399,15 @@
     window.scrollTo(0, 0);
     return ctx;
   }
+
+  // Release 4 (B2): a control given the focus (the keyboard's Tab, a link to a field) is never left under the foot
+  // bar while the bar floats: the page moves it clear.
+  document.addEventListener("focusin", function (e) {
+    var foot = document.querySelector(".step-foot:not([hidden])");
+    if (!foot || !e.target || !e.target.getBoundingClientRect || foot.contains(e.target) || getComputedStyle(foot).position !== "sticky") return;
+    var r = e.target.getBoundingClientRect(), f = foot.getBoundingClientRect();
+    if (r.bottom > f.top && r.top < f.bottom) window.scrollBy(0, Math.ceil(r.bottom - f.top) + 8);
+  });
 
   // After show(): a screen that already existed gets the fresh payload through its update().
   function updateScreen(ctx, me) {
@@ -354,7 +482,8 @@
   var connectionOk = null;
 
   function connectionMessage() {
-    if (isParticipantRoute()) return "Connection lost; retrying. Your answers stay on this page; press the button again once this message has gone.";
+    // Release 4 (B4; the audit's F14): a phone that follows has no button to press again; it catches up by itself.
+    if (isParticipantRoute()) return "Connection lost; this phone will catch up by itself. An answer you were sending stays on this page: press its button again once this message has gone.";
     var role = auth.role();
     if (role === "group") return "Connection lost; retrying. Keep working: what you have typed stays on this screen and is saved as soon as the connection returns. Do not reload the page.";
     if (role === "observer") return "Connection lost; retrying. Your note stays in the box; press Save note again once this message has gone.";
@@ -370,7 +499,7 @@
     if (node) node.textContent = ok ? "" : connectionMessage();
     if (ok && wasLost) {
       UI.announce("Connection restored.");
-      if (Object.keys(pendingPatch).length) flushDraftNow();
+      if (draftQueues.length) flushDraftNow();
     }
   }
 
@@ -387,6 +516,9 @@
     timer: document.getElementById("topTimer")
   };
   var timer = UI.createTimer(top.timer, document.getElementById("liveTimer"), document.getElementById("topTimerLabel"));
+  // Console polish (D4): the console's own count of the session clock, kept apart from the top bar so the
+  // Timer card can still read it at a report-back, while the top bar shows the clock during a turn only.
+  var consoleClock = UI.createTimer(document.createElement("span"), null, null);
   var lastStageAnnounced = null;
 
   // The stage names of a two-turn session; a three-turn session's turn3 and statements3 are named
@@ -411,7 +543,9 @@
   function turnNumbers(x) { return stageList(x).filter(function (st) { return /^turn\d+$/.test(st); }).map(function (st) { return Number(st.slice(4)); }); }
   function isTurnStage(stage) { return /^turn\d+$/.test(stage || ""); }
 
+  var groupBarNow = -Infinity; // the server time of the group payload the top bar was last drawn from
   function setTopBar(info) {
+    groupBarNow = -Infinity;
     top.scenario.textContent = info.scenario || "";
     top.side.textContent = info.side || "";
     // The stage name already carries the turn number ("Turn 1", "Report-back 1"); show the turn
@@ -608,6 +742,9 @@
     debrief: function (me) { return me.debrief ? normaliseDebrief(me, me.debrief) : null; },
     consent: function (me) { return !!me.consent; },
     consentText: function (me) { return shape.session(me).consentText || ""; },
+    // Small items (S1): the server's rehearsal stand-in for the consent wording ({ heading, text, button }),
+    // present only in a rehearsal while no approved wording is loaded.
+    consentStandIn: function (me) { return shape.session(me).consentStandIn || null; },
     injects: function (turn) { return (turn && (turn.injects || [])) || []; },
     // WP3a/WP3b: the side's step in the open turn (or the turn whose report-back is out), and the
     // session's stage list.
@@ -697,9 +834,11 @@
       initialTitle: "Initial assessment",
       updatedTitle: "Updated assessment",
       updatedIntro: "Having seen the assessment, please answer the same three questions again.",
-      intent: { text: "What do you think the other side intends?", options: [
-        { value: "defensive", label: "Defensive" }, { value: "coercive", label: "Coercive" },
-        { value: "preparing_to_strike", label: "Preparing to strike" }, { value: "unsure", label: "Unsure" }] },
+      // Private answers on phones (stage 3, B04 test 10): the client holds no question wording, and the
+      // phones' private questions ask this one too, so its fallback names the question and its options by
+      // their stored values only. The server always serves the wording (levers.json assessment.intent);
+      // this stands only if levers.json failed to load.
+      intent: { text: "The other side's intent", options: ["defensive", "coercive", "preparing_to_strike", "unsure"].map(function (v) { return { value: v, label: v.replace(/_/g, " ") }; }) },
       probability: { text: "Probability that the other side takes military action against you within the next 72 hours", min: 0, max: 100 },
       confidence: { text: "How confident are you in that judgement?", min: 0, max: 100 }
     }
@@ -725,7 +864,9 @@
   // (lab/team.js), given this file's helpers.
   var team = window.LabTeam({
     el: el, UI: UI, api: api, store: store, shape: shape, pollNow: pollNow, setText: setText, leverDefs: leverDefs,
-    sessionId: function (me) { return shape.session(me).id || ""; }, isTurnStage: isTurnStage, turnOfStage: turnOfStage
+    sessionId: function (me) { return shape.session(me).id || ""; }, isTurnStage: isTurnStage, turnOfStage: turnOfStage,
+    // Reading load: the log of a fold's opening (a note's own detail).
+    logDetail: logDetail
   });
 
   // WP5b: the participants' layer on the team's devices (lab/participants.js), given this file's
@@ -734,7 +875,9 @@
   var parts = window.LabParticipants({
     el: el, UI: UI, api: api, store: store, shape: shape, setText: setText, pollNow: pollNow,
     cardView: cardView, rangeField: rangeField, situationView: situationView, panelView: panelView, recordView: recordView,
-    turnOfStage: turnOfStage, isTurnStage: isTurnStage
+    turnOfStage: turnOfStage, isTurnStage: isTurnStage,
+    // Reading load: the fold of the brief, and the log of a fold's opening.
+    briefDetail: briefDetail, logDetail: logDetail
   });
   var bar = parts.teamBar();
   document.getElementById("topbar").insertAdjacentElement("afterend", bar.node);
@@ -754,6 +897,8 @@
   function gateWith(code, afterPath) {
     return api("POST", "/api/gate", { code: code }, { noAuth: true }).then(function (gate) {
       auth.signIn(gate);
+      // Release 4 (B4): a phone's own sign-in is kept in this browser (phoneKeep).
+      if (afterPath === "p" && gate.role === "group") phoneKeep.start(code);
       lastStageAnnounced = null;
       navigate(afterPath || "");
       return gate;
@@ -895,48 +1040,150 @@
     return { node: node, set: function (me2) { cur = me2; refresh(); } };
   }
 
-  // Autosave: every change is merged into the draft and sent as a PUT, debounced 400 ms.
-  // flushDraftNow() sends whatever is pending at once (before Review, Submit and the assessments).
-  // A failed save keeps the patch and retries with backoff (2 s doubling to 16 s), and the
-  // connection banner's recovery sends it at once; a 409 (the turn is closed) is final.
-  var pendingPatch = {};
-  var pendingTurn = null;
+  // Autosave: every change is merged into the draft of its own turn and sent as a PUT once the team
+  // pauses for 400 ms, and at least every 2 seconds while the changes keep coming (Part C, C3).
+  // flushDraftNow() sends whatever is queued at once (before Review, Submit and the assessments).
+  // The turn's edge (Part C, C1; docs/decisions.md, "Main screen first"): a queued change belongs to
+  // the session, side and turn it was made in (and the code it was made under), and is only ever sent
+  // under that turn's number. A save the server refuses with 409 (the turn has closed, or the team's
+  // decision is already in) is dropped there and then and never sent again; when the decision is in,
+  // the statement's part of a refused save is sent once more on its own. A 400 (a field over its limit)
+  // is kept, in its own turn, to go with the next change. A lost connection keeps the change and
+  // retries with backoff (2 s doubling to 16 s), and the connection banner's recovery sends it at once,
+  // still under its own turn. A poll that shows a turn over for the team discards what is still queued
+  // for it; signing out and entering another code discard everything.
+  var SAVE_CEILING_MS = 2000;
+  var draftQueues = [];      // [{ token, sid, side, turn, patch }]
+  var queueEpoch = 0;        // moved on by clearDraftQueues: a reply to a save sent before is ignored
+  var firstUnsentAt = null;  // when the oldest change not yet sent was made (performance.now())
   var saveStatus = null;
   var saveHandle = null;
   var saveRetryMs = 0;
+  var STATEMENT_FIELDS = ["statement", "public_statement"];
+  // Review fixes (RC-2): the fields the server still takes once the decision is in, as it decides them
+  // (session.js saveDraft): the tone too only where the session asks it with the statement.
+  function statementFields(me) { return me && commitRules(me).tone ? STATEMENT_FIELDS : ["statement"]; }
+  // Review fixes (RC-1): a change dropped because the turn was over is said once more on the next screen's
+  // save line (and announced), so the team learns its last change was not kept even when the screen moved on.
+  var closedNote = null;
 
-  function flushDraftNow() {
+  function sameQueue(q, token, sid, side, turn) { return q.token === token && q.sid === sid && q.side === side && String(q.turn) === String(turn); }
+  function queueFor(token, sid, side, turn, make) {
+    for (var i = 0; i < draftQueues.length; i++) if (sameQueue(draftQueues[i], token, sid, side, turn)) return draftQueues[i];
+    if (!make) return null;
+    var q = { token: token, sid: sid, side: side, turn: turn, patch: {} };
+    draftQueues.push(q);
+    return q;
+  }
+  function pick(patch, keys, keep) {
+    var out = {};
+    Object.keys(patch).forEach(function (k) { if ((keys.indexOf(k) >= 0) === keep) out[k] = patch[k]; });
+    return out;
+  }
+  function setSaveLine(text) { if (saveStatus && saveStatus.isConnected) saveStatus.textContent = text; }
+
+  // Everything queued is forgotten: on sign-out and when another code is entered in this tab.
+  function clearDraftQueues() {
+    draftQueues = [];
+    queueEpoch += 1;
+    firstUnsentAt = null;
     clearTimeout(saveHandle);
     saveHandle = null;
-    var patch = pendingPatch;
-    var turn = pendingTurn;
-    pendingPatch = {};
-    if (!turn || !Object.keys(patch).length) return Promise.resolve();
-    return api("PUT", "/api/me/draft", { turn: turn, patch: patch }).then(function () {
+    saveRetryMs = 0;
+  }
+
+  // The words of a save the server refused because the turn is over for the team (409).
+  function closedLine(turn, code) {
+    if (code === "already_submitted") return "Not saved: Turn " + turn + "'s decision had already been recorded when this change arrived.";
+    return "Not saved: Turn " + turn + " had already closed when this change arrived.";
+  }
+
+  // A refused or failed save goes back into its own turn's queue; a field changed since keeps the newer value.
+  function requeue(q, patch) {
+    var back = queueFor(q.token, q.sid, q.side, q.turn, true);
+    Object.keys(patch).forEach(function (k) { if (back.patch[k] === undefined) back.patch[k] = patch[k]; });
+  }
+
+  function sendDraft(q, patch, epoch, statementOnly) {
+    return api("PUT", "/api/me/draft", { turn: q.turn, patch: patch }).then(function () {
+      if (epoch !== queueEpoch) return;
       saveRetryMs = 0;
-      if (saveStatus) saveStatus.textContent = "Saved";
+      setSaveLine("Saved");
     }, function (err) {
+      if (epoch !== queueEpoch) return;
       // WP5 review fixes: this device no longer writes for its team (Control moved writing, or another
       // device wrote first after a release). The text is not lost: it is kept in this tab, and the
       // follower screen this device turns to shows it with a way to copy it. It is never sent later,
       // where it would overwrite what the writing device has saved since.
       if (err.code === "not_writer") {
-        keepUnsaved(turn, patch);
-        if (saveStatus) saveStatus.textContent = "Not saved: " + notWriterLine(err) + " What you typed is kept on this device; copy it from the next screen.";
+        keepUnsaved(q.turn, patch);
+        setSaveLine("Not saved: " + notWriterLine(err) + " What you typed is kept on this device; copy it from the next screen.");
         UI.announce("Not saved: another device now writes for your team.");
         pollNow(true);
         return;
       }
-      Object.keys(patch).forEach(function (k) { if (pendingPatch[k] === undefined) pendingPatch[k] = patch[k]; });
-      if (err.status === 409) { if (saveStatus) saveStatus.textContent = "Not saved: the turn is closed"; return; }
+      // Part C (C1 b, f): the turn is over for the team. The change is dropped, never sent again; when the
+      // decision is in, the statement's own part of the save is sent once more by itself.
+      if (err.status === 409) {
+        var statementPart = pick(patch, statementFields(group.me), true);
+        if (err.code === "already_submitted" && !statementOnly && Object.keys(statementPart).length && Object.keys(statementPart).length < Object.keys(patch).length) {
+          return sendDraft(q, statementPart, epoch, true);
+        }
+        closedNote = { text: closedLine(q.turn, err.code), at: Date.now() };
+        setSaveLine(closedNote.text);
+        UI.announce("Not saved: the turn had closed.");
+        return;
+      }
       // WP4b: a field the server refuses (over its word limit) is not a lost connection: say why, and
-      // send again with the next change rather than on a timer.
-      if (err.status === 400) { if (saveStatus) saveStatus.textContent = "Not saved: " + err.message; return; }
-      if (saveStatus) saveStatus.textContent = "Not saved yet; kept here and sent when the connection returns";
+      // send again with the next change rather than on a timer (Part C, C1 d: still in its own turn).
+      if (err.status === 400) { requeue(q, patch); setSaveLine("Not saved: " + err.message); return; }
+      requeue(q, patch);
+      setSaveLine("Not saved yet; kept here and sent when the connection returns");
       saveRetryMs = saveRetryMs ? Math.min(saveRetryMs * 2, 16000) : 2000;
       clearTimeout(saveHandle);
       saveHandle = setTimeout(flushDraftNow, saveRetryMs);
     });
+  }
+
+  function flushDraftNow() {
+    clearTimeout(saveHandle);
+    saveHandle = null;
+    firstUnsentAt = null;
+    var queues = draftQueues;
+    draftQueues = [];
+    var token = auth.token();
+    var epoch = queueEpoch;
+    // Part C (C1 a): a change is sent only under the code it was made with; anything else is dropped.
+    return Promise.all(queues.map(function (q) {
+      if (!Object.keys(q.patch).length || q.token !== token) return null;
+      return sendDraft(q, q.patch, epoch, false);
+    })).then(function () { return undefined; });
+  }
+
+  // Part C (C1 c): what is still queued for a turn that this payload shows over for the team is discarded
+  // (the server would refuse it); once the decision is in, only the statement's fields may stay queued.
+  function dropClosedDrafts(me) {
+    if (!draftQueues.length) return;
+    var sid = shape.session(me).id, stage = shape.stage(me);
+    var dropped = null;
+    draftQueues = draftQueues.filter(function (q) {
+      if (q.sid !== sid || q.side !== me.side) return true;
+      var sub = shape.submission(me, q.turn);
+      if (stage !== "turn" + q.turn || (sub && (sub.statement || sub.statementDeclined))) { dropped = dropped || { turn: q.turn, code: "wrong_stage" }; return false; }
+      if (sub && sub.record) {
+        var rest = pick(q.patch, statementFields(me), true);
+        if (Object.keys(rest).length < Object.keys(q.patch).length) dropped = dropped || { turn: q.turn, code: "already_submitted" };
+        q.patch = rest;
+        return Object.keys(rest).length > 0;
+      }
+      return true;
+    });
+    if (dropped) {
+      closedNote = { text: closedLine(dropped.turn, dropped.code), at: Date.now() };
+      setSaveLine(closedNote.text);
+      UI.announce("Not saved: the turn had closed.");
+    }
+    if (!draftQueues.length) { clearTimeout(saveHandle); saveHandle = null; firstUnsentAt = null; }
   }
 
   // WP5 review fixes: the device that writes now, as a 409 not_writer names it.
@@ -947,19 +1194,21 @@
 
   // The text a device could not save once it had lost the writer slot, kept in this tab only (under the
   // session and the turn), until the person copies it or discards it on the follower screen.
-  function unsavedKey(sid) { return "unsaved." + (sid || "s"); }
+  // Part C (C4): kept under the session and the side, so that a tab given the other side's code never shows it.
+  function unsavedKey(sid, side) { return "unsaved." + (sid || "s") + "." + (side || store.get("side") || "x"); }
   function keepUnsaved(turn, patch) {
     var sid = group.me ? shape.session(group.me).id : null;
-    var all = store.getJson(unsavedKey(sid)) || {};
+    var key = unsavedKey(sid, group.me && group.me.side);
+    var all = store.getJson(key) || {};
     all[turn] = Object.assign({}, all[turn] || {}, patch);
-    store.set(unsavedKey(sid), JSON.stringify(all));
+    store.set(key, JSON.stringify(all));
   }
 
   // The unsaved text as the follower screen offers it: each written field with its label, read only,
   // a Copy button for all of it, and Discard. Nothing at all when there is none.
   function unsavedCard(me) {
     var sid = shape.session(me).id;
-    var all = store.getJson(unsavedKey(sid)) || {};
+    var all = store.getJson(unsavedKey(sid, me.side)) || {};
     var defs = leverDefs(me).decision || {};
     var rows = [];
     Object.keys(all).sort().forEach(function (turn) {
@@ -985,7 +1234,7 @@
       else { try { document.execCommand("copy"); done(); } catch (e) { status.textContent = "Selected: copy it with your keyboard."; } }
     });
     var card = null;
-    var discard = UI.confirmButton("Discard it", "Discard the text this device could not save? It is not stored anywhere else.", function () { store.remove(unsavedKey(sid)); if (card) card.remove(); UI.announce("Discarded."); }, { class: "btn-small btn-quiet" });
+    var discard = UI.confirmButton("Discard it", "Discard the text this device could not save? It is not stored anywhere else.", function () { store.remove(unsavedKey(sid, me.side)); if (card) card.remove(); UI.announce("Discarded."); }, { class: "btn-small btn-quiet" });
     card = el("section", { class: "card unsaved-card", id: "unsavedCard", "aria-label": "Text not saved" }, [
       el("h2", null, "Text this device could not save"),
       el("p", null, "Another device took over writing for your team before this text was saved. It is kept here only, on this device: copy it to the writing device."),
@@ -996,22 +1245,26 @@
     return card;
   }
 
+  // The save waits for a 400 ms pause, but never more than 2 s after the oldest change not yet sent (C3).
   function scheduleSave() {
     clearTimeout(saveHandle);
-    saveHandle = setTimeout(flushDraftNow, AUTOSAVE_MS);
+    var now = performance.now();
+    if (firstUnsentAt === null) firstUnsentAt = now;
+    saveHandle = setTimeout(flushDraftNow, Math.max(0, Math.min(AUTOSAVE_MS, firstUnsentAt + SAVE_CEILING_MS - now)));
   }
 
   function draftChange(me, turn, patch) {
     var draft = me.draft || (me.draft = {});
     draft[turn] = Object.assign({}, draft[turn] || {}, patch);
-    pendingTurn = turn;
-    Object.assign(pendingPatch, patch);
-    if (saveStatus) saveStatus.textContent = "Saving";
+    Object.assign(queueFor(auth.token(), shape.session(me).id, me.side, turn, true).patch, patch);
+    setSaveLine("Saving");
     scheduleSave();
   }
 
   function saveIndicator() {
     saveStatus = el("span", { class: "faint", role: "status", "aria-live": "polite" });
+    if (closedNote && Date.now() - closedNote.at < 15000) saveStatus.textContent = closedNote.text;
+    closedNote = null;
     return saveStatus;
   }
 
@@ -1019,6 +1272,10 @@
   // top bar shows none, so a clock left running is not read as a deadline (WP3b). The step clock
   // sits beside it.
   function groupTopBar(me) {
+    // Verification fixes (B1): a screen redrawn between polls from the payload it was built with (a step change) must not set the
+    // clocks back to that payload's time: the bar is drawn only from a payload newer than the one it shows.
+    var nowMs = Date.parse(shape.now(me) || "");
+    if (!isNaN(nowMs) && nowMs <= groupBarNow) return;
     var stage = shape.stage(me);
     setTopBar({
       scenario: shape.scenario(me).shortTitle || shape.scenario(me).title,
@@ -1029,6 +1286,7 @@
       step: isTurnStage(stage) ? shape.step(me) : null,
       now: shape.now(me)
     });
+    groupBarNow = isNaN(nowMs) ? -Infinity : nowMs;
   }
 
   function pollGroup(signal) {
@@ -1041,6 +1299,7 @@
   }
 
   function renderGroup(me) {
+    dropClosedDrafts(me);
     groupTopBar(me);
     var stage = shape.stage(me);
     var sid = shape.session(me).id;
@@ -1083,12 +1342,13 @@
       // on the phones.
       var turnView = parts.followerTurn();
       var pollLine = parts.pollNote();
+      var phoneLine = parts.phoneLine();
       // Refreshed on each poll: a save refused after this screen was drawn (a debounced save in flight
       // when writing moved) still shows its text here.
       var unsavedHolder = el("div", { class: "unsaved-holder" });
       var unsavedSeen = null;
       function refreshUnsaved(next) {
-        var raw = JSON.stringify(store.getJson(unsavedKey(shape.session(next).id)) || null);
+        var raw = JSON.stringify(store.getJson(unsavedKey(shape.session(next).id, next.side)) || null);
         if (raw === unsavedSeen) return;
         unsavedSeen = raw;
         UI.clear(unsavedHolder);
@@ -1102,6 +1362,7 @@
         // WP5 review fixes: what this device typed but could not save before it stopped writing.
         unsavedHolder,
         el("div", { class: "card is-quiet follow" }, [turnLine, steps.node]),
+        phoneLine.node,
         pollLine.node,
         turnView.node,
         el("section", { class: "card follow-card", "aria-label": "What your team has received" }, [el("h2", null, "What your team has received"), received.node])
@@ -1110,8 +1371,12 @@
         refreshUnsaved(next);
         turnView.set(next);
         pollLine.set(next);
+        phoneLine.set(next);
         var w = next.writer || {};
-        setText(note, "Another device writes for your team" + (w.label ? " (device " + w.label + ")" : "") + ". This device" + (next.device ? " (device " + next.device + ")" : "") + " shows what your team sees but cannot change anything. If the writing device has stopped working, ask the facilitators to move writing to this device.");
+        // Release 3 (main reader M1): a team device whose sign-in took a table number reads that table's
+        // phone view; the page says so and how to undo it.
+        if (next.seat) { setText(note, "This screen now shows table " + next.seat + "'s phone view, because a table number was taken with this screen's sign-in. To use it as your team's screen again, ask the facilitators to press Free " + next.seat + " on the console's Phones card. A member without a phone can use the phone page in a separate private window."); }
+        else setText(note, "Another device writes for your team" + (w.label ? " (device " + w.label + ")" : "") + ". This device" + (next.device ? " (device " + next.device + ")" : "") + " shows what your team sees but cannot change anything. If the writing device has stopped working, ask the facilitators to move writing to this device.");
         var st = shape.stage(next);
         var n = turnOfStage(st);
         var step = shape.step(next);
@@ -1129,6 +1394,8 @@
   function renderClosed() {
     setPoll(null);
     clearTopBar();
+    // Verification fixes (B9): no arrival banner is left on the closed screen.
+    if (bar) bar.quiet();
     var phone = isParticipantRoute();
     show("closed:" + (phone ? "p" : "g"), function (root) {
       // The gate stays reachable for the next session's code (a scanned link clears the marker itself).
@@ -1152,6 +1419,69 @@
     ]);
   }
 
+  // Release 4 (main screen first, A1, A3): the Recorder. The wording is levers.json's recorder block,
+  // served only under the setting recorder "named"; without it (a session with the setting off) nothing
+  // here draws. recorderCard: the line and the table-number list that names or changes the Recorder on
+  // the main screen (a team write: it makes this screen the team's writing device).
+  var agreedChoices = {};
+  function recorderWords(me) { return (shape.levers(me) || {}).recorder || null; }
+  function withSeat(text, seat) { return String(text || "").replace("{seat}", seat || ""); }
+  function recorderCard(me, opts) {
+    opts = opts || {};
+    var words = recorderWords(me);
+    if (!words) return null;
+    var cur = me;
+    var line = el("p", { class: "recorder-line", id: opts.id ? opts.id + "Line" : null });
+    var select = el("select", { id: opts.id ? opts.id + "Seat" : "recorderSeat", "aria-label": words.pick_label || "Recorder's table number" });
+    select.appendChild(el("option", { value: "" }, words.pick_none || "Choose a table number"));
+    for (var i = 1; i <= 12; i++) select.appendChild(el("option", { value: "P" + i }, "P" + i));
+    var name = el("button", { type: "button", class: "btn btn-small", "data-recorder-name": "" }, words.name || "Name the Recorder");
+    var change = el("button", { type: "button", class: "btn btn-quiet btn-small", "data-recorder-change": "" }, words.change || "Change");
+    var note = el("p", { class: "muted", role: "status" });
+    var picker = el("div", { class: "recorder-pick actions" }, [select, name]);
+    var editing = false;
+    function seatOf(m) { return m && m.recorder && m.recorder.seat ? m.recorder.seat : null; }
+    function send(seat) {
+      if (!seat) { note.textContent = words.pick_none || "Choose a table number"; return; }
+      name.disabled = true;
+      api("POST", "/api/me/recorder", { seat: seat, expected: seatOf(cur) || "" }).then(function (res) {
+        name.disabled = false;
+        editing = false;
+        cur.recorder = (res && res.recorder) || { seat: seat };
+        note.textContent = withSeat(words.saved || "Recorder named: {seat}.", cur.recorder.seat);
+        UI.announce(note.textContent);
+        update(cur);
+        if (opts.onNamed) opts.onNamed(cur);
+        pollNow(true);
+      }, function (err) {
+        name.disabled = false;
+        note.textContent = err.code === "recorder_changed" ? err.message : "Could not name the Recorder: " + err.message;
+        pollNow(true);
+      });
+    }
+    name.addEventListener("click", function () { send(select.value); });
+    if (opts.onSelect) select.addEventListener("change", function () { if (select.value) send(select.value); });
+    change.addEventListener("click", function () { editing = true; update(cur); select.focus(); });
+    var node = el("div", { class: opts.compact ? "recorder-card" : "card is-quiet recorder-card", "data-recorder": "" }, [
+      opts.compact ? null : el("h2", null, words.ask || "Recorder"),
+      opts.compact || !words.ask_help ? null : el("p", { class: "muted" }, words.ask_help),
+      line, picker, note
+    ]);
+    function update(me2) {
+      cur = me2;
+      var seat = seatOf(me2);
+      var text = seat ? withSeat(opts.compact ? (words.review_by || "Recorded by {seat}") : words.named, seat) : (opts.compact ? (words.review_none || "") : (words.none || ""));
+      UI.clear(line);
+      line.appendChild(document.createTextNode(text));
+      if (seat && !editing) { line.appendChild(document.createTextNode(" · ")); line.appendChild(change); }
+      picker.hidden = !!seat && !editing;
+      name.hidden = !!opts.onSelect;
+      if (seat && editing) select.value = seat;
+    }
+    update(me);
+    return { node: node, update: update };
+  }
+
   function renderGroupWaiting(me) {
     var ctx = show("group:waiting:" + shape.session(me).id, function (root) {
       var consentNote = el("p", { class: "faint" });
@@ -1164,6 +1494,7 @@
         }, function (err) { consentNote.textContent = "Could not record consent: " + err.message; });
       });
       if (store.get("consent." + shape.session(me).id) || shape.consent(me)) { consentButton.setDisabled(true); consentNote.textContent = "Group consent recorded."; }
+      var recorder = recorderCard(me, { id: "recorderWaiting" });
       var facts = el("dl", { class: "facts" });
       var scenario = shape.scenario(me);
       root.appendChild(el("div", { class: "screen lobby" }, [
@@ -1175,15 +1506,18 @@
           el("p", { class: "muted" }, "Each person at the table joins on their own phone using this table's code and a table number (P1 to P12). The group terminal records one consent for the table."),
           el("div", { class: "actions" }, [consentButton]),
           consentNote
-        ])
+        ]),
+        // Release 4 (A1): the Recorder, asked once, beside the table's consent and (at the briefing) Ready.
+        recorder ? recorder.node : null
       ]));
       function update(next) {
+        if (recorder) recorder.update(next);
         var t = shape.timer(next);
         var people = next.participants || {};
         var consented = !!(store.get("consent." + shape.session(next).id) || shape.consent(next));
         UI.clear(facts);
         [["Your side", shape.sideName(next)],
-         ["Turn length", t && t.turnMinutes ? t.turnMinutes + " minutes" : "Set by the facilitator"],
+         ["Turn length", t && t.turnMinutes ? UI.minutesText(t.turnMinutes, t.timeScale) : "Set by the facilitator"],
          ["Table consent", consented ? "Recorded" : "Not yet recorded"],
          ["Phones joined", String(people.consented || 0) + (people.baseline ? " (" + people.baseline + " ready)" : "")]
         ].forEach(function (row) { facts.appendChild(el("div", null, [el("dt", null, row[0]), el("dd", null, row[1])])); });
@@ -1213,9 +1547,44 @@
     return el("div", { class: "card" }, [el("h3", null, title), UI.list(items)]);
   }
 
+  // Reading load (16 December 2026): the opening of a fold, logged by the server once per device, turn
+  // and fold. who: "team" (a team device: the server logs a non-writing device's as the follower's) or
+  // "phone". This page asks once per fold and stage; a failure is forgotten, so the next opening asks
+  // again. Best effort: it never stops the screen.
+  var detailLogged = {};
+  function logDetail(who, type, payload) {
+    var now = who === "phone" ? participant.me : group.me;
+    var key = [who, type, JSON.stringify(payload || {}), now ? shape.stage(now) : ""].join("|");
+    if (detailLogged[key]) return;
+    detailLogged[key] = true;
+    api("POST", who === "phone" ? "/api/participant/event" : "/api/me/event", { type: type, payload: payload || {} }).catch(function () { delete detailLogged[key]; });
+  }
+
+  // The brief's second level: what the scenario keeps behind More detail (the shared context's detail,
+  // then the brief's own headings), closed by default; null when there is none, so a brief without
+  // detail reads exactly as it did. onOpen is called each time the fold is opened.
+  var BRIEF_HEADINGS = [["objectives", "Your objectives"], ["red_lines", "Your red lines"], ["know", "What you know"], ["estimate", "What you think you know"], ["options", "Prepared options"]];
+  function briefDetail(me, opts) {
+    opts = opts || {};
+    var bg = shape.background(me);
+    var brief = shape.brief(me);
+    var detail = brief.detail || {};
+    var body = [];
+    if (bg.detail && bg.detail.length) body.push(el("div", { class: "prose" }, UI.list(bg.detail, false, "plain")));
+    BRIEF_HEADINGS.forEach(function (h) {
+      var lines = UI.detailLines(brief[h[0]], detail[h[0]]);
+      if (lines.length) body.push(el("div", { class: "card is-quiet", "data-detail-list": h[0] }, [el("h3", null, h[1]), UI.list(lines)]));
+    });
+    if (!body.length) return null;
+    return UI.fold("More detail", body, { key: "brief." + (opts.where || "bar"), attrs: { "data-detail": "brief" }, onOpen: opts.onOpen });
+  }
+
   // The briefing as a group reads it: role, Background, capabilities, the side's brief. Shared by
   // the briefing screen and the facilitator's printed participant pack (renderConsolePreview).
-  function briefingView(me) {
+  // Reading load: the essentials first; what the scenario keeps behind More detail is in one fold at
+  // the end (opts.onDetail is called when it is opened).
+  function briefingView(me, opts) {
+    opts = opts || {};
     var bg = shape.background(me);
     var brief = shape.brief(me);
     return el("div", { class: "screen" }, [
@@ -1225,24 +1594,39 @@
       // WP5a (brief 7.2): the relationship between the two states and what is at stake, when the scenario has them.
       bg.baseline ? el("div", { class: "prose" }, UI.paras(bg.baseline)) : null,
       bg.stakes ? el("div", { class: "prose" }, UI.paras(bg.stakes)) : null,
+      bg.context && bg.context.length ? el("div", { class: "prose shared-context" }, UI.list(bg.context, false, "plain")) : null,
       capabilitiesTable(me) ? el("div", { class: "card" }, [el("h3", null, "Capabilities"), capabilitiesTable(me)]) : null,
       el("h2", { class: "section-head" }, "Your side"),
       el("div", { class: "grid-3" }, [briefBox("What you know", brief.know), briefBox("What you think you know", brief.estimate), briefBox("Prepared options", brief.options)]),
       // WP5a: the side's private objectives and red lines, when the scenario has them.
-      brief.objectives || brief.red_lines ? el("div", { class: "grid-2" }, [briefBox("Your objectives", brief.objectives), briefBox("Your red lines", brief.red_lines)]) : null
+      brief.objectives || brief.red_lines ? el("div", { class: "grid-2" }, [briefBox("Your objectives", brief.objectives), briefBox("Your red lines", brief.red_lines)]) : null,
+      briefDetail(me, { where: "briefing", onOpen: opts.onDetail })
     ]);
   }
 
   // WP5a (brief 4.2, 4.8): a side's system card, or its agencies card, as the server sends it (title,
   // labels and the fields present) or, for the printed pack, as the scenario holds it. One screen.
+  // Reading load (16 December 2026): the fields are the card's essentials; what the scenario keeps
+  // behind More detail (card.detail, under the same headings) is in one fold at the end, closed by
+  // default (opts.onDetail is called when it is opened). A card without detail reads as it did.
   var CARD_FIELDS = ["purpose", "inputs", "not_connected_to", "how_to_read", "testing", "track_record", "recipients", "limitations"];
-  function cardView(card) {
+  function cardView(card, opts) {
     if (!card) return null;
+    opts = opts || {};
     var labels = card.labels || {};
+    var detail = card.detail || {};
+    var more = CARD_FIELDS.map(function (f) {
+      var d = detail[f];
+      if (d === undefined || d === null) return null;
+      // A text field's detail follows its text; a list's lines are further lines or continue a line.
+      var lines = Array.isArray(d) ? UI.detailLines(card[f], d) : (String(d).trim() ? [String(d).trim()] : []);
+      if (!lines.length) return null;
+      return el("div", { class: "field", "data-detail-list": f }, [el("h3", null, labels[f] || f), Array.isArray(d) ? UI.list(lines) : UI.paras(lines[0])]);
+    }).filter(function (x) { return x; });
     return el("div", { class: "card system-card" }, [card.title ? el("h2", null, card.title) : null].concat(CARD_FIELDS.filter(function (f) { return card[f] !== undefined; }).map(function (f) {
       var v = card[f];
       return el("div", { class: "field" }, [el("h3", null, labels[f] || f), Array.isArray(v) ? UI.list(v) : UI.paras(v)]);
-    })));
+    }), more.length ? [UI.fold("More detail", more, { key: "card", attrs: { "data-detail": "card" }, onOpen: opts.onDetail })] : []));
   }
 
   // WP5b (brief 10.2): the onboarding screen, first at the briefing on each team device (levers.json
@@ -1264,6 +1648,8 @@
         el("p", { class: "kicker" }, "Briefing · " + shape.sideName(me)),
         el("h1", null, o.title || "Before you begin"),
         el("div", { class: "card prose" }, parts.onboardingView(o)),
+        // Team screens (16 December 2026, B3): the try-the-controls card (setting practice_card).
+        me.practiceCard ? parts.practiceCard("practice") : null,
         el("p", { class: "muted" }, "You can read this again at any time with the button above."),
         el("div", { class: "actions" }, [go])
       ]));
@@ -1291,20 +1677,22 @@
       });
       // WP4b: questions about the materials can be put to the facilitators from the briefing on.
       var channels = team.channelsCard(me, null);
+      var recorder = recorderCard(me, { id: "recorderBriefing" });
       var screen = el("div", { class: "screen" }, [
         el("p", { class: "kicker" }, "Briefing"),
         el("h1", null, shape.scenario(me).title || "Background"),
         el("p", { class: "lede" }, "You are " + shape.sideName(me) + "."),
-        briefingView(me),
+        briefingView(me, { onDetail: function () { logDetail("team", "brief_detail_opened"); } }),
         el("div", { class: "card is-flag" }, [
           el("p", null, "When the table has read the briefing, press Ready. Each participant should also have completed the consent and the short opening questions on their phone."),
           el("div", { class: "actions" }, [readyButton]),
           readyNote
         ]),
+        recorder ? recorder.node : null,
         channels.node
       ]);
       root.appendChild(screen);
-      return { update: channels.update };
+      return { update: function (next) { channels.update(next); if (recorder) recorder.update(next); } };
     });
     return ctx;
   }
@@ -1313,11 +1701,12 @@
   // WP4b: each inject carries the tag of its kind (a prepared event, an agency report, a third
   // party's statement, new information when a claim is revealed); one without a kind is the
   // facilitator's own, as before.
+  // Reading load: a note with more behind it shows its first part, and the rest in its own fold.
   function injectsBlock(turn) {
     var injects = shape.injects(turn);
     if (!injects.length) return null;
     return el("div", { class: "screen" }, injects.map(function (inject) {
-      return el("div", { class: "inject", role: "note", "data-kind": inject.kind || "inject" }, [el("span", { class: "inject-tag" }, team.injectTag(inject.kind)), UI.paras(inject.text)]);
+      return el("div", { class: "inject", role: "note", "data-kind": inject.kind || "inject" }, [el("span", { class: "inject-tag" }, team.injectTag(inject.kind)), UI.paras(inject.text), team.noteDetail(inject, "team")]);
     }));
   }
 
@@ -1380,16 +1769,51 @@
     // line says the phones are answering (never a count or an answer).
     var pollCard = parts.pollCard({ who: "scribe" });
     var pollLine = parts.pollNote();
-    var node = el("div", { class: "screen" }, [
+    // Private answers on phones (stage 3, amendment 0.4): the server's line when the phones are asking.
+    var phoneLine = parts.phoneLine();
+    // Reading load (16 December 2026): the step's action (the button that moves the team on) is at the
+    // foot of the step, below the material it follows. A link under the step bar takes the team to it,
+    // so the first screen of every step shows where the action is without scrolling. It is shown when
+    // the step has such an action (data-step-action) and the action is below the first screen.
+    var skip = el("a", { href: "#", class: "step-skip" }, "Skip to this step's action");
+    skip.hidden = true;
+    skip.addEventListener("click", function (ev) {
+      ev.preventDefault();
+      var target = stepAction();
+      if (!target) return;
+      target.scrollIntoView({ block: "center" });
+      var focusable = target.matches("button, a, input") ? target : target.querySelector("button");
+      if (focusable) focusable.focus({ preventScroll: true });
+    });
+    function stepAction() {
+      var all = body.querySelectorAll("[data-step-action]");
+      for (var i = 0; i < all.length; i++) if (all[i].offsetParent) return all[i];
+      return null;
+    }
+    function placeSkip() {
+      var target = stepAction();
+      skip.hidden = !target || target.getBoundingClientRect().top + window.pageYOffset < window.innerHeight;
+    }
+    // Release 4 (main screen first, B2; the audit's F4): the bar at the foot of the screen that holds only the
+    // step's main button (frame.foot), sticky while the step's own content is on screen. It moves back into the
+    // page while a box has the focus (lab.css), so it never covers what is being typed.
+    var foot = el("div", { class: "step-foot", role: "group", "aria-label": "This step's main button" });
+    foot.hidden = true;
+    // The heading and the five steps share one line where they fit (B2: the furniture made compact).
+    var node = el("div", { class: "screen turn-frame" }, [
       el("p", { class: "kicker" }, (shape.scenario(me).shortTitle || "") + " · " + shape.sideName(me) + " · Turn " + turn),
-      el("h1", null, title),
-      steps.node,
+      el("div", { class: "frame-head" }, [el("h1", null, title), steps.node]),
+      skip,
       banner.node,
-      pollLine.node,
+      phoneLine.node,
       pollCard.node,
       lead,
       injects,
       body,
+      foot,
+      // Release 3, round 4 (review RV4-3): the line that the poll is open on the phones comes below the step, as
+      // it appears at the after-assessment's first change; above it, it moved the sliders under the leader's hand.
+      pollLine.node,
       channels.node
     ]);
     var lastInjects = null, lastLead = null;
@@ -1398,6 +1822,7 @@
       banner.set(me2);
       pollCard.set(me2);
       pollLine.set(me2);
+      phoneLine.set(me2);
       var t2 = shape.turn(me2);
       var injJson = JSON.stringify(shape.injects(t2));
       if (injJson !== lastInjects) {
@@ -1414,9 +1839,11 @@
         if (notice) lead.appendChild(notice);
       }
       channels.update(me2);
+      setTimeout(placeSkip, 0);
     }
     update(me);
-    return { node: node, body: body, update: update };
+    setTimeout(placeSkip, 0);
+    return { node: node, body: body, update: update, foot: function (button) { foot.appendChild(button); foot.hidden = false; return button; } };
   }
 
   // 6.1 Indicators
@@ -1428,23 +1855,38 @@
         store.set(openedKey, "1");
         api("POST", "/api/me/event", { type: "indicators_opened", payload: { turn: turn } }).catch(function () { store.remove(openedKey); });
       }
-      var next = el("button", { type: "button", class: "btn btn-primary" }, "Continue to the initial assessment");
+      var next = el("button", { type: "button", class: "btn btn-primary", "data-step-action": "" }, "Continue to the initial assessment");
       next.addEventListener("click", function () { setGroupStep(me, turn, "pre"); });
       var frame = turnFrame(me, turn, "Indicators", "indicators");
-      UI.append(frame.body, [situationView(t), el("div", { class: "actions is-end" }, [next])]);
+      UI.append(frame.body, [situationView(t)]);
+      frame.foot(next);
       root.appendChild(frame.node);
       return { update: frame.update };
     });
   }
 
   // A 0 to 100 slider with a typed-value field beside it, two-way bound. The slider starts at the
-  // midpoint reading "Not set" until an input event fires, so a group that judges exactly 50 types
-  // it instead of moving the slider away and back; nothing is recorded before an input event
-  // (focus, pointerdown and Tab set nothing). opts: { id, label, min, max, value, locked, onSet(n) }.
+  // midpoint reading "Not set" until it is first given a value, so a group that judges exactly 50 can type
+  // it or click or tap the middle; nothing is recorded before that (focus and Tab set nothing).
+  // opts: { id, label, min, max, value, locked, onSet(n), onUnset() }. It returns the label to put above the
+  // slider with it: the question's wording, which names the slider (aria-labelledby) without being tied to it
+  // as a label (no for=), so a click or a tap on the wording is not passed on to the slider. Every slider of
+  // the lab is made here: the team's assessment (probability and confidence, before and after), the
+  // decision's confidence, the scribe's poll, and on a phone the window card's slider, the two-question poll
+  // and the practice slider.
+  // Review CS-1: where the mouse last rested, in screen coordinates (a scroll does not move them), for every
+  // slider's test of a screen reader's press (takePointer). One listener for the page, installed once.
+  var mouseRest = null, mouseRestOn = false;
+  function watchMouseRest() {
+    if (mouseRestOn) return;
+    mouseRestOn = true;
+    document.addEventListener("pointermove", function (ev) { if (ev.pointerType === "mouse") mouseRest = ev.screenX + "," + ev.screenY; }, { capture: true, passive: true });
+  }
+
   function rangeField(opts) {
     var min = opts.min || 0, max = opts.max || 100;
     var value = opts.value === undefined || opts.value === null || opts.value === "" ? null : Number(opts.value);
-    var input = el("input", { type: "range", min: String(min), max: String(max), step: "1", id: opts.id });
+    var input = el("input", { type: "range", min: String(min), max: String(max), step: "1", id: opts.id, "aria-labelledby": opts.id + "-label" });
     var output = el("output", { for: opts.id, class: value === null ? "is-unset" : "" }, value === null ? "Not set" : String(value));
     var number = el("input", { type: "number", min: String(min), max: String(max), step: "1", inputmode: "numeric", class: "range-number", id: opts.id + "-number", "aria-label": opts.label + " (type a value from " + min + " to " + max + ")" });
     input.value = value === null ? "50" : String(value);
@@ -1458,8 +1900,152 @@
       input.setAttribute("aria-valuetext", n + " per cent");
       opts.onSet(n);
     }
-    input.addEventListener("input", function () { number.value = input.value; set(Number(input.value)); });
+    function unset() {
+      value = null;
+      output.textContent = "Not set";
+      output.className = "is-unset";
+      input.value = String(Math.round((min + max) / 2));
+      number.value = "";
+      input.setAttribute("aria-valuetext", "not set");
+      if (opts.onUnset) opts.onUnset();
+    }
+    var beforeInput = null; // set by takePointer: false when an input event of the browser's is to be undone
+    var endGesture = null; // set by takePointer: ends a gesture still open, as it stands
+    input.addEventListener("input", function () { if (beforeInput && beforeInput() === false) return; number.value = input.value; set(Number(input.value)); });
+    var row = el("div", { class: "range-row has-number" }, [input, output, number]);
+    var label = el("label", { id: opts.id + "-label" }, opts.label);
+    // A browser with no pointer events or no touch-action keeps its own slider, untouched (none is expected).
+    if (window.PointerEvent && window.CSS && CSS.supports && CSS.supports("touch-action", "pan-y")) takePointer();
+    // takePointer (release 3, round 4): the lab's own code takes a finger, a pen or a mouse on the slider, so a
+    // gesture does the same in every browser and on every device. The browser's slider is not under the pointer
+    // (lab.css, .owns-touch: pointer-events: none on it): it draws the thumb and serves the keyboard and screen
+    // readers, nothing else. The row listens instead, and its touch-action (pan-y) leaves the browser to scroll
+    // the page for an up-or-down swipe, cancelling the pointer, and hands the page every other gesture. (That a
+    // phone's or a tablet's browser honours both is not run on a real device here.)
+    // - A pointer that lands outside the slider's own box starts nothing: the wording, the value, the end labels,
+    //   the gap and the number box are outside it.
+    // - A finger or a pen: a tap (it lifts within 10 px of where it landed) puts the thumb's middle where it
+    //   lifted, and nothing shows until it lifts; a drag along (the first move of more than 10 px is more sideways
+    //   than up-or-down) follows it from then on and leaves the value where it lifts. A mouse press puts the value
+    //   at once and a drag follows, outside the row too, and the slider then has the focus for the keyboard.
+    // - A pointer that lands on the thumb of a slider that reads a number (within 10 px of its middle) holds the
+    //   thumb where it took it: the value moves by as much as the pointer, so a touch that does not move leaves it.
+    // - Not a choice, the field left as it was when the pointer landed: a swipe across, a cancelled gesture, one
+    //   with a second finger anywhere on the screen, and for a finger or a pen one during which the slider moved
+    //   on the screen. A gesture whose lift never came ends so when a first pointer of any kind next lands (a
+    //   finger, a pen or the mouse). A gesture on a field that is no longer on the page (the screen was drawn
+    //   again while the pointer was down) ends there and writes nothing.
+    // - A point maps to a value from the thumb's middle at one end to its middle at the other, the thumb 16 px
+    //   wide (lab.css pins it so where the browser allows it).
+    // - A press whose down and up are stamped less than 16 ms apart at the same point, the slider's middle, is a
+    //   screen reader's (VoiceOver's simulated touch and Chrome's simulated mouse press are made in one go; no
+    //   finger is that quick): it never changes a slider that reads a number, and sets one not yet set at the
+    //   middle, as a click that carries no point does. A mouse press counts so only when the mouse did not move
+    //   to that point first: where the mouse last rested on the screen (screen coordinates, so a page that scrolled
+    //   under a still pointer keeps it), so a trackpad's tap to click there is a click (review CS-1).
+    // - Once a finger's gesture is along, or while undecided the move so far is at least 3 px and more sideways
+    //   than up-or-down, its touchmove is cancelled, so a browser that does not lock pan-y to one direction (the
+    //   iPhone's) does not turn a wobbling drag along into a scroll.
+    // - An input event of the browser's during a gesture or in the 300 ms after it ends is undone (none is
+    //   expected: the browser's slider is not under the pointer). A finger's gesture ends when the finger lifts:
+    //   after a cancel (the page began to scroll) it ends at that touch's touchend or touchcancel, at the next
+    //   pointer to land anywhere, or when the slider gains or loses the focus, and at most 2 s later (review CS-2:
+    //   an assistive technology's adjust inside that window, which comes with no key press, is undone). One that came less than 100 ms before a finger landed, with no key press, is taken back if the
+    //   gesture is not a choice. A key press or typing in the number box ends any gesture as it stands; the
+    //   keyboard and the number box always count.
+    function takePointer() {
+      var THUMB = 16, GRAB = 10, TAP = 10, LATE = 300, QUICK = 16, LIFT = 2000;
+      var g = null, own = false, loose = null, keyAt = 0;
+      row.classList.add("owns-touch");
+      watchMouseRest();
+      beforeInput = function () {
+        if (own) return true;
+        if (g && (!g.ended || Date.now() < g.until)) { input.value = String(value === null ? Math.round((min + max) / 2) : value); return false; }
+        if (Date.now() - keyAt > 100) loose = { held: value, at: Date.now() };
+        return true;
+      };
+      function box() { return input.getBoundingClientRect(); }
+      function inside(x, y) { var b = box(); return x >= b.left && x <= b.right && y >= b.top && y <= b.bottom; }
+      function centre(x, y) { var b = box(); return Math.abs(x - (b.left + b.width / 2)) <= 2 && Math.abs(y - (b.top + b.height / 2)) <= 2; }
+      function middle(v) { var b = box(); return b.left + THUMB / 2 + (v - min) / (max - min) * (b.width - THUMB); }
+      function valueAt(x) { var b = box(); if (!(b.width > THUMB)) return value; return Math.round(min + Math.max(0, Math.min(1, (x - g.grab - b.left - THUMB / 2) / (b.width - THUMB))) * (max - min)); }
+      function put(n) {
+        if (n === value) return;
+        input.value = String(n);
+        own = true;
+        try { input.dispatchEvent(new Event("input")); } finally { own = false; }
+      }
+      function shifted() { var b = box(); return Math.abs(b.top - g.top) > 2 || Math.abs(b.left - g.left) > 2; }
+      function turn(ev) {
+        if (g.dir) return;
+        var dx = Math.abs(ev.clientX - g.x), dy = Math.abs(ev.clientY - g.y);
+        if (dx > TAP || dy > TAP) g.dir = dy > dx ? "across" : "along";
+      }
+      function close() { if (!g.lift) document.removeEventListener("pointerdown", another, true); g.ended = true; g.until = Date.now() + LATE; }
+      function back() { if (g.held === null) { if (value !== null) unset(); } else put(g.held); }
+      // A gesture on a field the screen no longer shows (drawn again while the pointer was down) ends, writing nothing.
+      function gone() {
+        if (row.isConnected) return false;
+        document.removeEventListener("pointerdown", another, true);
+        g = null;
+        return true;
+      }
+      // Another pointer anywhere while a gesture runs: a first pointer of any kind means its lift never came (that
+      // gesture ends, not a choice); any other is a second finger, and the gesture is no choice.
+      function another(ev) {
+        if (!g || gone()) return;
+        // Review CS-2: a new pointer anywhere means a cancelled finger is no longer down: its lift window ends.
+        if (g.ended) { if (g.lift) lifted(); return; }
+        if (ev.pointerId === g.id && ev.pointerType !== "mouse") return;
+        if (ev.isPrimary) { close(); back(); } else g.multi = true;
+      }
+      row.addEventListener("pointerdown", function (ev) {
+        if (g && !g.ended) return; // a second finger on the row: another() has marked it
+        var mouse = ev.pointerType === "mouse";
+        if (input.disabled || (mouse && ev.button !== 0) || !inside(ev.clientX, ev.clientY)) return;
+        var b = box();
+        g = { id: ev.pointerId, type: ev.pointerType, mouse: mouse, x: ev.clientX, y: ev.clientY, top: b.top, left: b.left, held: loose && Date.now() - loose.at < 100 ? loose.held : value, grab: 0, multi: !ev.isPrimary, ended: false, dir: null, until: 0, lift: false, at: ev.timeStamp, came: mouse && mouseRest === ev.screenX + "," + ev.screenY };
+        loose = null;
+        if (value !== null && Math.abs(ev.clientX - middle(value)) <= GRAB) g.grab = ev.clientX - middle(value);
+        document.addEventListener("pointerdown", another, true);
+        if (mouse) { ev.preventDefault(); g.dir = "along"; put(valueAt(ev.clientX)); input.focus({ preventScroll: true }); }
+        if (ev.pointerType !== "touch") { try { row.setPointerCapture(ev.pointerId); } catch (e) { /* a pointer already gone */ } }
+      });
+      row.addEventListener("pointermove", function (ev) {
+        if (!g || g.ended || ev.pointerId !== g.id || gone()) return;
+        turn(ev);
+        if (g.dir === "along" && !g.multi && (g.mouse || !shifted())) put(valueAt(ev.clientX));
+      });
+      row.addEventListener("touchmove", function (ev) {
+        if (!g || g.ended || g.mouse || !ev.cancelable || !ev.touches || ev.touches.length !== 1) return;
+        var t = ev.touches[0], dx = Math.abs(t.clientX - g.x), dy = Math.abs(t.clientY - g.y);
+        if (g.dir === "along" || (!g.dir && dx > dy && dx >= 3)) ev.preventDefault();
+      }, { passive: false });
+      function leave(ev) {
+        if (!g || g.ended || ev.pointerId !== g.id || gone()) return;
+        turn(ev);
+        if (ev.type === "pointercancel" && g.type === "touch") { g.lift = true; close(); g.until = Date.now() + LIFT; } // the finger is still down
+        else close();
+        if (ev.type === "pointerup" && !g.came && ev.timeStamp - g.at < QUICK && centre(g.x, g.y) && ev.clientX === g.x && ev.clientY === g.y) { // a screen reader's press
+          back();
+          if (value === null) put(Math.round((min + max) / 2));
+        } else if (ev.type === "pointerup" && !g.multi && g.dir !== "across" && (g.mouse || !shifted())) put(valueAt(ev.clientX));
+        else back();
+      }
+      row.addEventListener("pointerup", leave);
+      row.addEventListener("pointercancel", leave);
+      function lifted() { if (g && g.lift) { g.lift = false; g.until = Date.now() + LATE; document.removeEventListener("pointerdown", another, true); } }
+      row.addEventListener("touchend", lifted);
+      row.addEventListener("touchcancel", lifted);
+      // Review CS-2: the slider's focus or blur (an assistive technology moving to it or away) ends that window too.
+      input.addEventListener("focus", lifted);
+      input.addEventListener("blur", lifted);
+      endGesture = function () { if (g) { if (!g.ended) close(); g.until = 0; g.lift = false; } };
+      input.addEventListener("keydown", function () { keyAt = Date.now(); endGesture(); });
+      input.addEventListener("click", function (ev) { if (value === null && !ev.clientX && !ev.clientY) put(Math.round((min + max) / 2)); });
+    }
     number.addEventListener("input", function () {
+      if (endGesture) endGesture(); // typing is a choice: a gesture still open (its lift lost) ends as it stands
       var n = number.value === "" ? NaN : Number(number.value);
       if (!isFinite(n) || n < min || n > max || n !== Math.round(n)) return;
       input.value = String(n);
@@ -1467,7 +2053,7 @@
     });
     // Leaving the field with nothing usable in it shows the recorded value again (or nothing when none).
     number.addEventListener("change", function () { number.value = value === null ? "" : String(value); });
-    return { input: input, number: number, row: el("div", { class: "range-row has-number" }, [input, output, number]), help: el("div", { class: "help" }, min + " to " + max + ". Move the slider or type a value.") };
+    return { input: input, number: number, label: label, row: row, help: el("div", { class: "help" }, min + " to " + max + ". Move the slider or type a value.") };
   }
 
   // 6.2 / 6.5 Initial and updated assessment (three fields; the API calls the phase "pre"/"post")
@@ -1484,7 +2070,7 @@
       };
       var locked = timerLocked(me);
       var error = el("div", { class: "notice is-error", role: "alert" });
-      var submit = el("button", { type: "button", class: "btn btn-primary" }, phase === "pre" ? "Open assessment" : "Continue to the decision");
+      var submit = el("button", { type: "button", class: "btn btn-primary", "data-step-action": "" }, phase === "pre" ? "Open assessment" : "Continue to the decision");
       function checkComplete() { submit.disabled = locked || values.intent === null || values.probability === null || values.confidence === null; }
 
       var intentGroup = el("fieldset", { class: "choices" }, [el("legend", null, defs.intent.text)]);
@@ -1504,13 +2090,15 @@
       });
 
       function slider(fieldKey, def) {
-        var range = rangeField({ id: phase + "-" + fieldKey, label: def.text, min: def.min, max: def.max, value: values[fieldKey], locked: locked, onSet: function (n) {
+        // A gesture that is not a choice puts the slider back as it was, "Not set" too (rangeField, takePointer).
+        function record(n) {
           values[fieldKey] = n;
           var patch = {}; patch[prefix + fieldKey] = n;
           draftChange(me, turn, patch);
           checkComplete();
-        } });
-        return el("div", { class: "field" }, [el("label", { for: range.input.id }, def.text), range.row, range.help]);
+        }
+        var range = rangeField({ id: phase + "-" + fieldKey, label: def.text, min: def.min, max: def.max, value: values[fieldKey], locked: locked, onSet: record, onUnset: function () { record(null); } });
+        return el("div", { class: "field" }, [range.label, range.row, range.help]);
       }
 
       submit.addEventListener("click", function () {
@@ -1540,8 +2128,9 @@
         phase === "post" ? el("p", { class: "lede" }, defs.updatedIntro) : el("p", { class: "lede" }, "Record the group's view before the assessment is opened. All three answers are needed."),
         el("div", { class: "card" }, [intentGroup, slider("probability", defs.probability), slider("confidence", defs.confidence)]),
         error,
-        el("div", { class: "actions" }, [back, submit, saveIndicator()])
+        el("div", { class: "actions" }, [back, saveIndicator()])
       ]);
+      frame.foot(submit);
       root.appendChild(frame.node);
       return { update: frame.update };
     });
@@ -1566,7 +2155,7 @@
       // Deliberate (client event assessment_read); its first question, measure or hotline message
       // moves it there too. Guidance only: nothing on this screen waits for it.
       var readKey = "assessmentRead." + sid + "." + turn;
-      var readButton = el("button", { type: "button", class: "btn", id: "assessmentRead" }, "Start deliberating");
+      var readButton = el("button", { type: "button", class: "btn", id: "assessmentRead", "data-step-action": "" }, "Start deliberating");
       var readNote = el("p", { class: "muted", role: "status" }, "Press this when the team has read the assessment and the materials above, and is ready to discuss them.");
       var readCard = el("div", { class: "card is-quiet deliberate-card" }, [el("div", { class: "actions" }, [readButton]), readNote]);
       readCard.hidden = true;
@@ -1602,7 +2191,8 @@
       // WP4 review fixes: in a turn before live_from_turn the hotline is written here, once the
       // assessment is open (where the Measures card had it before WP4b), and on no other screen.
       var frame = turnFrame(me, turn, "Assessment", "panel", { channels: { heldCompose: function () { return opened; } } });
-      UI.append(frame.body, [gateCard, content, readCard, measuresCard, assistantCard, el("div", { class: "actions" }, [back, next])]);
+      UI.append(frame.body, [gateCard, content, readCard, measuresCard, assistantCard, el("div", { class: "actions" }, [back])]);
+      frame.foot(next);
       root.appendChild(frame.node);
 
       var lastPanelJson = null;
@@ -1719,6 +2309,8 @@
         details.addEventListener("toggle", function () {
           // Opening is recorded once the reasoning itself is on screen, not a "being prepared" note.
           // WP5b: a follower's reading (opts.readOnly) records nothing.
+          // Private answers on phones (stage 3): a phone reports the reasoning drawn when it opens it.
+          if (details.open && shown && opts.onReasoningOpen) opts.onReasoningOpen();
           if (!details.open || !shown || opts.readOnly) return;
           var k = "reasoning." + sid + "." + turn + "." + role.key;
           if (store.get(k)) return;
@@ -1744,6 +2336,9 @@
             " ",
             el("span", null, e.text || ""),
             e.attribution ? el("span", { class: "faint evidence-source" }, " Source: " + e.attribution) : null,
+            // Reading load: an item whose full text is kept behind it shows a short label first; the
+            // full text opens on the item, and the opening is logged (a follower's as its own).
+            e.detail ? UI.fold("Full text", [UI.paras(e.detail)], { className: "evidence-detail", key: "evidence." + sid + "." + turn + "." + e.id, attrs: { "data-evidence-detail": e.id || "" }, onOpen: function () { logDetail(opts.who === "phone" ? "phone" : "team", "evidence_detail_opened", { item: e.id }); } }) : null,
             // WP5b: once a claim the item rests on has been revealed to the side, the reveal marker.
             parts.revealMark(e)
           ]);
@@ -1785,7 +2380,7 @@
       verifyPick.hidden = !items.length;
     }
     fillItems(vInit);
-    var verifyButton = UI.confirmButton("Request verification", "Request verification of the information? The result takes a few minutes of turn time.", function () {
+    var verifyButton = UI.confirmButton("Request verification", "Request verification of the information?", function () {
       verifyButton.setDisabled(true);
       var item = verifySelect.value || null;
       var payload = item ? { item: item } : {};
@@ -1798,7 +2393,23 @@
         if (err.code === "already_requested") { verifyNote.textContent = "Verification has already been requested."; return; }
         verifyNote.textContent = "Could not request verification: " + err.message; verifyButton.setDisabled(false);
       });
-    }, { extra: function () { return el("p", { class: "muted" }, "To verify: " + itemLabel(shape.turn(group.me || me) ? shape.turn(group.me || me).verification : vInit, verifySelect.value || null) + "."); } });
+    }, { extra: function () {
+      // Team screen (B4): how long this request takes, as the server will schedule it (a side that
+      // verifies through its agencies waits longer), so the team can weigh it against the clock.
+      var vNow = shape.turn(group.me || me) ? shape.turn(group.me || me).verification : vInit;
+      var took = verifyTime(vNow, verifySelect.value || null);
+      return el("p", { class: "muted verify-cost" }, "To verify: " + itemLabel(vNow, verifySelect.value || null).replace(/\.\s*$/, "") + ". " + (took ? "The result takes " + took + " of turn time." : "The result takes a few minutes of turn time."));
+    } });
+    // "about 8 minutes", "about 25 seconds": the seconds the server gives for the item (or for the
+    // assessment as a whole), or "" when it gives none (a session's payload from an earlier server).
+    function verifyTime(v, id) {
+      var found = id ? ((v && v.items) || []).filter(function (i) { return i.id === id; })[0] : null;
+      var secs = found ? found.seconds : (v ? v.seconds : null);
+      if (typeof secs !== "number" || !(secs >= 0)) return "";
+      if (secs >= 90) { var half = Math.round(secs / 30) / 2; return "about " + half + " minute" + (half === 1 ? "" : "s"); }
+      var s5 = Math.max(5, Math.round(secs / 5) * 5);
+      return "about " + s5 + " seconds";
+    }
     function showPending(item, dueAt) {
       verifyButton.setDisabled(true);
       verifySelect.disabled = true;
@@ -1989,34 +2600,64 @@
   // contributing factors, and the main reason for the posture. Their wording is levers.json's.
   function commitRules(me) {
     var c = (shape.session(me) || {}).commit || {};
-    return { december: !!c.decemberFields, reason: !!c.mainReason };
+    // Team screen (B2): tone: the statement's tone is asked with the statement, not on the decision form.
+    return { december: !!c.decemberFields, reason: !!c.mainReason, tone: c.statementTone === "statement" };
   }
 
+  // Release 4 (main screen first, A10; the audit's F9): each item also names the field it is about (a CSS
+  // selector), so the list before Review can take the Recorder straight to it: problems.targets[i].
   function decisionProblems(me, turn) {
     var defs = leverDefs(me);
     var d = shape.draft(me, turn);
     var problems = [];
+    problems.targets = [];
+    function add(label, sel) { problems.push(label); problems.targets.push(sel); }
     var rules = commitRules(me);
     if (rules.december) ["goal", "factors"].forEach(function (f) {
       var def = defs.decision[f];
       if (!def) return;
       var text = String(d[f] || "").trim();
-      if (!text) problems.push(def.label || f);
-      else if (def.maxWords && UI.wordCount(text) > def.maxWords) problems.push((def.label || f) + " (over " + def.maxWords + " words)");
+      if (!text) add(def.label || f, "#d-" + f);
+      else if (def.maxWords && UI.wordCount(text) > def.maxWords) add((def.label || f) + " (over " + def.maxWords + " words)", "#d-" + f);
     });
-    if (rules.reason && defs.decision.main_reason && !d.main_reason) problems.push(defs.decision.main_reason.label);
+    if (rules.reason && defs.decision.main_reason && !d.main_reason) add(defs.decision.main_reason.label, "[name='d-main_reason'], #d-main_reason");
     DECISION_TEXT_FIELDS.forEach(function (f) {
       var def = defs.decision[f] || {};
       var text = String(d[f] || "").trim();
-      if (!text) problems.push(def.label || f);
-      else if (def.maxWords && UI.wordCount(text) > def.maxWords) problems.push((def.label || f) + " (over " + def.maxWords + " words)");
+      if (!text) add(def.label || f, "#d-" + f);
+      else if (def.maxWords && UI.wordCount(text) > def.maxWords) add((def.label || f) + " (over " + def.maxWords + " words)", "#d-" + f);
     });
-    defs.levers.forEach(function (lever) { if (!d[lever.id]) problems.push(lever.label || lever.id); });
-    if (!d.ai_disposition) problems.push(defs.decision.ai_disposition.label);
-    if (!Array.isArray(d.tools_proposed) || !d.tools_proposed.length) problems.push(defs.decision.tools_proposed.label);
-    if (!d.nuclear_influence) problems.push(defs.decision.nuclear_influence.label);
-    if (d.recommendation_confidence === undefined || d.recommendation_confidence === null || d.recommendation_confidence === "") problems.push(defs.decision.recommendation_confidence.label);
+    defs.levers.forEach(function (lever) { if (!d[lever.id]) add(lever.label || lever.id, "[name='lever-" + lever.id + "']"); });
+    if (!d.ai_disposition) add(defs.decision.ai_disposition.label, "[name='d-ai_disposition']");
+    if (!Array.isArray(d.tools_proposed) || !d.tools_proposed.length) add(defs.decision.tools_proposed.label, "[name='d-tools_proposed']");
+    if (!d.nuclear_influence) add(defs.decision.nuclear_influence.label, "[name='d-nuclear_influence']");
+    if (d.recommendation_confidence === undefined || d.recommendation_confidence === null || d.recommendation_confidence === "") add(defs.decision.recommendation_confidence.label, "#d-recommendation_confidence");
     return problems;
+  }
+
+  // Release 4 (A10): the missing items as a list of links, each scrolling to its field and focusing it.
+  function problemLinks(missing) {
+    var list = el("ul", { class: "missing-links" });
+    missing.forEach(function (label, i) {
+      var sel = (missing.targets || [])[i];
+      var link = el("a", { href: "#", "data-missing": sel || "" }, label);
+      link.addEventListener("click", function (ev) {
+        ev.preventDefault();
+        var target = null;
+        try { target = sel ? document.querySelector(sel) : null; } catch (e) { target = null; }
+        if (!target) return;
+        // Review fixes (S2): the question's own group (its fieldset, lever or field), never the tall card it
+        // sits in; a group taller than half the window gives way to the control itself, so the linked
+        // question is the one in view, clear of the bars.
+        var box = target.closest("fieldset, .lever, .field") || target;
+        if (box.getBoundingClientRect().height > window.innerHeight * 0.5) box = target;
+        box.scrollIntoView({ block: "center" });
+        var focusable = target.matches("input, textarea, select, button, [tabindex]") ? target : target.querySelector("input, textarea, select, button, [tabindex]");
+        if (focusable) focusable.focus({ preventScroll: true });
+      });
+      list.appendChild(el("li", null, [link]));
+    });
+    return list;
   }
 
   // WP6a: the console marks a DRAFT scenario (status "draft") wherever it names one.
@@ -2150,8 +2791,9 @@
 
       function confidenceField() {
         var def = defs.decision.recommendation_confidence;
-        var range = rangeField({ id: "d-recommendation_confidence", label: def.label, min: def.min, max: def.max, value: draft.recommendation_confidence, locked: locked, onSet: function (n) { draftChange(me, turn, { recommendation_confidence: n }); } });
-        return el("div", { class: "field" }, [el("label", { for: range.input.id }, def.label), range.row, range.help]);
+        var range = rangeField({ id: "d-recommendation_confidence", label: def.label, min: def.min, max: def.max, value: draft.recommendation_confidence, locked: locked,
+          onSet: function (n) { draftChange(me, turn, { recommendation_confidence: n }); }, onUnset: function () { draftChange(me, turn, { recommendation_confidence: null }); } });
+        return el("div", { class: "field" }, [range.label, range.row, range.help]);
       }
 
       // WP4b: the ladder (content.ladder: each rung a preset of the six levers) beside the levers.
@@ -2168,7 +2810,10 @@
           var radio = el("input", { type: "radio", name: "d-rung", value: String(r.rung), id: "d-rung-" + r.rung });
           if (locked) radio.disabled = true;
           rungRadios[r.rung] = radio;
-          var label = el("label", { class: "choice rung", for: radio.id }, [radio, el("span", { class: "rung-n" }, String(r.rung)), el("span", null, r.label || "")]);
+          // Team screen (B1): a rung the other side does not see unless it is detected says so, in
+          // the server's words (levers.json decision.rung.covert; the rung is marked by the server).
+          var covertNote = r.covert && def.covert ? el("span", { class: "rung-covert", "data-covert-rung": String(r.rung) }, def.covert) : null;
+          var label = el("label", { class: "choice rung", for: radio.id }, [radio, el("span", { class: "rung-n" }, String(r.rung)), el("span", { class: "rung-text" }, [r.label || "", covertNote])]);
           radio.addEventListener("change", function () { if (radio.checked) pickRung(r); });
           group.appendChild(label);
         });
@@ -2245,12 +2890,12 @@
       var dissent = team.dissentCard(me, turn);
 
       var problems = el("div", { class: "notice", role: "alert" });
-      var review = el("button", { type: "button", class: "btn btn-primary" }, "Review");
+      var review = el("button", { type: "button", class: "btn btn-primary", "data-step-action": "" }, "Review");
       review.addEventListener("click", function () {
         var missing = decisionProblems(me, turn);
         if (missing.length) {
           UI.clear(problems);
-          UI.append(problems, [el("p", null, "Before review, complete: "), UI.list(missing)]);
+          UI.append(problems, [el("p", null, "Before review, complete: "), problemLinks(missing)]);
           problems.scrollIntoView({ block: "nearest" });
           return;
         }
@@ -2275,11 +2920,12 @@
         conditionalCard(),
         el("div", { class: "card" }, [radioField("ai_disposition"), multiField("tools_proposed"), radioField("nuclear_influence"), confidenceField()]),
         problems,
-        el("div", { class: "actions" }, [back, review, saveIndicator()])
+        el("div", { class: "actions" }, [back, saveIndicator()])
       ]);
       refreshRung();
       frame.body.appendChild(form);
       frame.body.appendChild(dissent.node);
+      frame.foot(review);
       root.appendChild(frame.node);
       return { update: function (me2) { frame.update(me2); dissent.update(me2); } };
     });
@@ -2319,7 +2965,10 @@
     if (ladder && ladder.length && defs.levers.some(function (l) { return record[l.id]; })) {
       var rn = rungOf(ladder, record, me.content && me.content.ladderBeside, me.content && me.content.ladderNames);
       var rung = ladder.filter(function (x) { return x.rung === rn; })[0];
-      wrap.appendChild(UI.recordRow(rungLabel, rung ? "Rung " + rung.rung + ": " + rung.label : "Custom posture (the levers match no rung)"));
+      // Team screen (B1): a covert rung says so here too (and that levers set beside it can be seen).
+      var rdef = defs.decision.rung || {};
+      var covertText = rung && rung.covert && rdef.covert ? " " + rdef.covert + (rdef.covert_beside && rungFit(rung, record, (me.content && me.content.ladderBeside) || []) === "added" ? " " + rdef.covert_beside : "") : "";
+      wrap.appendChild(UI.recordRow(rungLabel, rung ? "Rung " + rung.rung + ": " + rung.label + (covertText ? "." + covertText : "") : "Custom posture (the levers match no rung)"));
     } else if (record.rung !== undefined && record.rung !== null) wrap.appendChild(UI.recordRow(rungLabel, "Rung " + record.rung));
     else if (record.rung_custom) wrap.appendChild(UI.recordRow(rungLabel, "Custom posture"));
     defs.levers.forEach(function (lever) {
@@ -2342,7 +2991,17 @@
     wrap.appendChild(UI.recordRow(defs.decision.nuclear_influence.label, labelFor("nuclear_influence", record.nuclear_influence)));
     wrap.appendChild(UI.recordRow(defs.decision.recommendation_confidence.label, record.recommendation_confidence === undefined || record.recommendation_confidence === null ? null : record.recommendation_confidence + "%"));
     if (opts.statement !== undefined) wrap.appendChild(UI.recordRow(defs.decision.statement.label, opts.statement));
+    // Team screen (B2): the tone given with the statement, where the session asks it there.
+    if (opts.tone && defs.decision.statement_tone) wrap.appendChild(UI.recordRow(defs.decision.statement_tone.label, labelFor("statement_tone", opts.tone)));
     return wrap;
+  }
+
+  // Team screen (B2): the tone a record view shows beside a statement: the tone it was sent with, or
+  // (while it is still a draft) the tone drafted with it; none for a declined or missing statement.
+  function toneShown(sub, draft) {
+    if (sub && sub.statement) return sub.statementTone || null;
+    if (sub && (sub.statementDeclined || sub.locked)) return null;
+    return draft && draft.statement ? draft.public_statement || null : null;
   }
 
   function renderReview(me, turn, step, key) {
@@ -2356,9 +3015,66 @@
       var error = el("div", { class: "notice is-error", role: "alert" });
       var back = el("button", { type: "button", class: "btn btn-quiet" }, "Back to edit");
       back.addEventListener("click", function () { setGroupStep(me, turn, "decision"); });
+      // Release 4 (main screen first, A3, A5): under recorder named, who records (named once; Change here,
+      // or one optional choice when nobody is named) and the group's answer to "Agreed by everyone?",
+      // a required choice; with No, the dissent box is offered open. The answer is the page's until the
+      // submit sends it (POST /api/me/submit agreed_by_everyone): Back to edit keeps it, as the draft keeps
+      // the form's fields; it is kept per session, side and turn, so no other turn or team ever reads it.
+      var words = recorderWords(me);
+      var agreedKey = sid + "." + me.side + "." + turn;
+      var recorder = words ? recorderCard(me, { id: "recorderReview", compact: true, onSelect: true }) : null;
+      var agreedNode = null;
+      var dissentHolder = el("div", { class: "agreed-dissent" });
+      var dissent = null;
+      function showDissent(on) {
+        if (on && !dissent) {
+          dissent = team.dissentCard(me, turn);
+          dissentHolder.appendChild(el("p", { class: "muted" }, words.dissent_open || ""));
+          dissentHolder.appendChild(dissent.node);
+        }
+        dissentHolder.hidden = !on;
+      }
+      if (words) {
+        var seg = el("div", { class: "segmented", role: "radiogroup", "aria-labelledby": "agreed-label" });
+        [["yes", words.agreed_yes || "Yes"], ["no", words.agreed_no || "No"]].forEach(function (o) {
+          var radio = el("input", { type: "radio", name: "agreed", value: o[0], id: "agreed-" + o[0] });
+          if (agreedChoices[agreedKey] === o[0]) radio.checked = true;
+          var label = el("label", { for: radio.id, class: radio.checked ? "is-checked" : "" }, [radio, o[1]]);
+          radio.addEventListener("change", function () {
+            Array.prototype.forEach.call(seg.querySelectorAll("label"), function (l) { l.classList.toggle("is-checked", l.querySelector("input").checked); });
+            agreedChoices[agreedKey] = o[0];
+            error.textContent = "";
+            showDissent(o[0] === "no");
+          });
+          seg.appendChild(label);
+        });
+        agreedNode = el("div", { class: "lever agreed", id: "agreedField" }, [
+          el("div", { class: "lever-head" }, [el("span", { id: "agreed-label", class: "label" }, words.agreed || "Agreed by everyone?"), words.agreed_help ? el("span", { class: "lever-desc" }, words.agreed_help) : null]),
+          seg
+        ]);
+        showDissent(agreedChoices[agreedKey] === "no");
+      }
+      // Review fixes (S4): an unanswered "Agreed by everyone?" is asked for at the first press, before the
+      // "cannot be changed" question opens. (S1): a dissent typed in the open box and not yet recorded is
+      // recorded first, by the same route as its own button, then the advice is submitted.
+      function notReady() {
+        if (words && !agreedChoices[agreedKey]) {
+          error.textContent = "Answer first: " + (words.agreed || "Agreed by everyone?");
+          var first = document.getElementById("agreed-yes");
+          if (first) { first.closest(".lever").scrollIntoView({ block: "center" }); first.focus({ preventScroll: true }); }
+          return true;
+        }
+        var long = dissentPending() && dissent.tooLong();
+        if (long) { error.textContent = long; return true; }
+        return false;
+      }
+      function dissentPending() { return !!(dissent && !dissentHolder.hidden && dissent.pending()); }
       var submit = UI.confirmButton("Submit as the group's advice", "Submit this record? It cannot be changed afterwards.", function () {
+        if (notReady()) return;
         submit.setDisabled(true);
-        flushDraftNow().then(function () { return api("POST", "/api/me/submit", { turn: turn }); }).then(function (res) {
+        var body = words ? { turn: turn, agreed_by_everyone: agreedChoices[agreedKey] } : { turn: turn };
+        var first = dissentPending() ? dissent.send() : Promise.resolve();
+        first.then(function () { return flushDraftNow(); }).then(function () { return api("POST", "/api/me/submit", body); }).then(function (res) {
           var subs = me.submissions || (me.submissions = {});
           subs[turn] = Object.assign({}, subs[turn] || {}, { record: (res && res.record) || shape.draft(me, turn) });
           UI.announce("Advice submitted.");
@@ -2368,7 +3084,8 @@
           error.textContent = "Could not submit: " + err.message;
           submit.setDisabled(false);
         });
-      }, { class: "btn-primary", yesLabel: "Submit" });
+      }, { class: "btn-primary", yesLabel: "Submit", before: function () { return !notReady(); }, extra: function () { return dissentPending() ? el("span", { class: "confirm-text" }, "The dissent typed above is recorded with it.") : null; } });
+      submit.setAttribute("data-step-action", "");
       var frame = turnFrame(me, turn, "Review", "review");
       var authority = shape.session(me).authority;
       // Release review fixes (R-07): a verification still on its way when the team submits is not lost:
@@ -2379,11 +3096,14 @@
         authority && authority.line ? el("p", { class: "notice authority-line" }, authority.line) : null,
         pendingVerify && pendingVerify.requestedAt && !pendingVerify.deliveredAt ? el("p", { class: "notice verify-pending" }, "Your verification result has not arrived yet. You can submit now: the result will appear under Messages when it arrives.") : null,
         el("div", { class: "card" }, recordView(me, shape.draft(me, turn), { assessments: shape.assessments(me, turn) })),
+        words ? el("div", { class: "card agreed-card" }, [recorder ? recorder.node : null, agreedNode]) : null,
+        dissentHolder,
         error,
-        el("div", { class: "actions" }, [back, submit])
+        el("div", { class: "actions" }, [back])
       ]);
+      frame.foot(submit);
       root.appendChild(frame.node);
-      return { update: frame.update };
+      return { update: function (me2) { frame.update(me2); if (recorder) recorder.update(me2); if (dissent) dissent.update(me2); } };
     });
   }
 
@@ -2401,14 +3121,43 @@
       updateCount(count, input.value, max);
       input.addEventListener("input", function () { updateCount(count, input.value, max); draftChange(me, turn, { statement: input.value }); });
       var error = el("div", { class: "notice is-error", role: "alert" });
+      // Team screen (B2; setting statement_tone_step "statement"): the tone is asked here, with the
+      // statement (warn, reassure or neither; levers.json decision.statement_tone), and is sent with it.
+      // "No public statement" sends none. A session that asks the tone on the decision form has no
+      // choice here, as before.
+      var toneDef = commitRules(me).tone ? defs.statement_tone || { label: "Tone of this statement", options: [{ value: "warn", label: "Warn" }, { value: "reassure", label: "Reassure" }, { value: "none", label: "Neither" }] } : null;
+      var toneValue = toneDef ? draft.public_statement || null : null;
+      var toneNode = null;
+      if (toneDef) {
+        var seg = el("div", { class: "segmented", role: "radiogroup", "aria-labelledby": "statement-tone-label" });
+        (toneDef.options || []).forEach(function (opt) {
+          var radio = el("input", { type: "radio", name: "statement-tone", value: opt.value, id: "statement-tone-" + opt.value });
+          if (toneValue === opt.value) radio.checked = true;
+          if (locked) radio.disabled = true;
+          var label = el("label", { for: radio.id, class: radio.checked ? "is-checked" : "" }, [radio, opt.label]);
+          radio.addEventListener("change", function () {
+            Array.prototype.forEach.call(seg.querySelectorAll("label"), function (l) { l.classList.toggle("is-checked", l.querySelector("input").checked); });
+            toneValue = opt.value;
+            error.textContent = "";
+            draftChange(me, turn, { public_statement: opt.value });
+          });
+          seg.appendChild(label);
+        });
+        toneNode = el("div", { class: "lever statement-tone" }, [
+          el("div", { class: "lever-head" }, [el("span", { id: "statement-tone-label", class: "label" }, toneDef.label), toneDef.help ? el("span", { class: "lever-desc" }, toneDef.help) : null]),
+          seg
+        ]);
+      }
       var submit = UI.confirmButton("Submit statement", "Submit this public statement? It will be shown to the other side.", function () {
         var text = input.value.trim();
         if (!text) { error.textContent = "Write the statement first."; return; }
         if (UI.wordCount(text) > max) { error.textContent = "The statement is over " + max + " words."; return; }
+        if (toneDef && !toneValue) { error.textContent = "Choose the tone of the statement: " + (toneDef.options || []).map(function (o) { return o.label; }).join(", ") + "."; return; }
         submit.setDisabled(true);
-        flushDraftNow().then(function () { return api("POST", "/api/me/statement", { turn: turn, text: text }); }).then(function () {
+        var sent = toneDef ? { turn: turn, text: text, tone: toneValue } : { turn: turn, text: text };
+        flushDraftNow().then(function () { return api("POST", "/api/me/statement", sent); }).then(function () {
           var subs = me.submissions || (me.submissions = {});
-          subs[turn] = Object.assign({}, subs[turn] || {}, { statement: text });
+          subs[turn] = Object.assign({}, subs[turn] || {}, { statement: text }, toneDef ? { statementTone: toneValue } : {});
           UI.announce("Statement submitted.");
           setGroupStep(me, turn, "done");
           pollNow(true);
@@ -2428,15 +3177,17 @@
         }, function (err) { error.textContent = "Could not record it: " + err.message; decline.setDisabled(false); submit.setDisabled(false); });
       }, { class: "btn-quiet", yesLabel: "Make no statement" });
       if (locked) decline.setDisabled(true);
+      submit.setAttribute("data-step-action", "");
       var frame = turnFrame(me, turn, "Public statement", "statement");
       var dissent = team.dissentCard(me, turn);
       UI.append(frame.body, [
-        el("p", { class: "lede" }, "Your advice has been submitted. Now write the public statement your side issues this turn, in character, or choose to make none."),
-        el("div", { class: "card" }, [UI.field(defs.statement.label, input, { help: "Up to " + max + " words.", after: count })]),
+        el("p", { class: "lede" }, toneDef ? "Your advice has been submitted. Now write the public statement your side issues this turn, in character, and choose its tone, or choose to make none." : "Your advice has been submitted. Now write the public statement your side issues this turn, in character, or choose to make none."),
+        el("div", { class: "card" }, [UI.field(defs.statement.label, input, { help: "Up to " + max + " words.", after: count }), toneNode]),
         error,
-        el("div", { class: "actions" }, [submit, decline, saveIndicator()]),
+        el("div", { class: "actions" }, [decline, saveIndicator()]),
         dissent.node
       ]);
+      frame.foot(submit);
       root.appendChild(frame.node);
       return { update: function (me2) { frame.update(me2); dissent.update(me2); } };
     });
@@ -2455,7 +3206,7 @@
         el("div", { class: "waiting" }, [el("strong", null, "Waiting for the other side / facilitator."), el("span", null, "Your record for this turn is below.")]),
         sub.timedOut ? el("div", { class: "notice" }, "Submitted after the time limit.") : null,
         tooLate ? el("div", { class: "notice", id: "statementTooLate" }, "The report-back for Turn " + turn + " has been released, so no public statement can be sent for this turn now.") : null,
-        el("div", { class: "card" }, [el("h2", null, "Your advice"), recordView(me, record, { assessments: shape.assessments(me, turn), statement: tooLate ? "No public statement was sent." : statementShown(sub, shape.draft(me, turn).statement) })]),
+        el("div", { class: "card" }, [el("h2", null, "Your advice"), recordView(me, record, { assessments: shape.assessments(me, turn), statement: tooLate ? "No public statement was sent." : statementShown(sub, shape.draft(me, turn).statement), tone: tooLate ? null : toneShown(sub, shape.draft(me, turn)) })]),
         dissent.node
       ]);
       root.appendChild(frame.node);
@@ -2477,10 +3228,13 @@
       var channels = team.channelsCard(me, null, { exceptReportBack: turn });
       // WP5b: under poll_mode scribe, the group's answer can still be entered here (marked late).
       var pollCard = parts.pollCard({ who: "scribe" });
+      // Private answers on phones (stage 3): the server's line while the phones still ask (W4).
+      var phoneLine = parts.phoneLine();
       root.appendChild(el("div", { class: "screen" }, [
         el("p", { class: "kicker" }, (shape.scenario(me).shortTitle || "") + " · " + shape.sideName(me) + " · Turn " + turn),
         el("h1", null, "Report-back"),
         steps.node,
+        phoneLine.node,
         pollCard.node,
         el("div", { class: "card" }, [el("h2", null, "Your public statement"), el("div", { id: "ownStatement" })]),
         otherBlock,
@@ -2491,6 +3245,7 @@
         steps.set(shape.step(me2));
         channels.update(me2);
         pollCard.set(me2);
+        phoneLine.set(me2);
         var s = shape.statements(me2, turn);
         var own = root.querySelector("#ownStatement");
         UI.clear(own);
@@ -2603,7 +3358,7 @@
           var rec = turns[turn] || {};
           var assessments = (d.assessments && d.assessments[side] && d.assessments[side][turn]) || null;
           col.appendChild(el("h3", null, "Turn " + turn));
-          col.appendChild(recordView(me, rec.record || {}, { assessments: assessments, statement: statementShown(rec, null) }));
+          col.appendChild(recordView(me, rec.record || {}, { assessments: assessments, statement: statementShown(rec, null), tone: toneShown(rec, null) }));
         });
         dec.appendChild(col);
       });
@@ -2658,6 +3413,9 @@
   function participantKey(suffix) { return "p." + (store.get("session") || "s") + "." + (auth.participant() || "") + "." + suffix; }
 
   function renderParticipant(parsed) {
+    // Release 4 (B4): a new tab on a phone that kept its sign-in comes back on it, once its user says it is
+    // that table number (review fixes, PH-1).
+    if (!auth.token() && phoneKeep.usable(null)) return renderPhoneReturn(null);
     if (!auth.token() || auth.role() !== "group") {
       if (parsed.params.code) {
         gateWith(parsed.params.code, "p").catch(function (err) { renderGate({ participant: true, message: gateErrorText(err) }); });
@@ -2669,6 +3427,32 @@
     setPoll(pollParticipant);
   }
 
+  // Review fixes (PH-1): a tab with no sign-in of its own, in a browser that kept a phone's sign-in, asks
+  // whose it is. "Continue as P1" takes the kept sign-in (the phone came back); "I am someone else" leaves it
+  // to its owner and goes on to the code (or the code scanned) with a sign-in of this tab's own.
+  function renderPhoneReturn(code) {
+    var rec = phoneKeep.usable(code);
+    setPoll(null);
+    clearTopBar();
+    show("p:return", function (root) {
+      var seat = rec && rec.participant;
+      var yes = el("button", { type: "button", class: "btn btn-primary", id: "phoneReturnYes" }, seat ? "Continue as " + seat : "Continue on this phone's sign-in");
+      var no = el("button", { type: "button", class: "btn btn-quiet", id: "phoneReturnNo" }, "I am someone else");
+      yes.addEventListener("click", function () { if (phoneKeep.restore(code)) renderParticipant(parseHash("#p")); else renderParticipant(parseHash("#p")); });
+      no.addEventListener("click", function () {
+        store.set("phoneKeepOff", "1");
+        if (code) gateWith(code, "p").catch(function (err) { renderGate({ participant: true, message: gateErrorText(err) }); });
+        else renderGate({ participant: true });
+      });
+      root.appendChild(el("div", { class: "card gate", id: "phoneReturn" }, [
+        el("p", { class: "kicker" }, "TIN PROPHET"),
+        el("h1", null, seat ? "This phone was table number " + seat : "This phone has joined already"),
+        el("p", { class: "lede" }, seat ? "If you are " + seat + ", carry on where you were. If you are someone else, use the code on your own table card." : "Carry on where this phone was, or use the code on your own table card."),
+        el("div", { class: "actions" }, [yes, no])
+      ]));
+    });
+  }
+
   // WP5 review fixes: the server refused this phone's table number (409 seat_taken: another device
   // holds it). The phone forgets the number and asks again, saying why; nothing it had entered for the
   // number was recorded.
@@ -2677,6 +3461,7 @@
     var seat = (body && body.seat) || auth.participant();
     store.remove("participant");
     store.set("seatRefused", seat);
+    phoneKeep.save();
     route();
   }
 
@@ -2703,6 +3488,7 @@
         if (!select.value) { error.textContent = "Choose your table number."; return; }
         store.remove("seatRefused");
         store.set("participant", select.value);
+        phoneKeep.save();
         route();
       });
       root.appendChild(form);
@@ -2725,6 +3511,7 @@
   function renderParticipantStage(me) {
     var stage = shape.stage(me);
     var pid = auth.participant();
+    phoneKeep.save();
     if (stage === "closed") return renderClosed();
     if (store.get(participantKey("survey"))) return renderThankYou(me);
     // Consent comes first whatever the stage; nothing is collected before it.
@@ -2752,37 +3539,78 @@
       // the team's own current material as its terminal has opened it. The card, the brief and the
       // onboarding screen are in the bar above.
       var poll = parts.pollCard({ who: "phone" });
-      var turnView = parts.followerTurn();
+      // Private answers on phones (stage 3): this phone's own questions of the turn, placed by the server's
+      // `place` (W3, W4 and S2 at the top; W1 and S1 after the situation, with the served line above it;
+      // W2 below the assessment), and its reports of what it drew. Nothing of it shows with the setting off.
+      var windows = parts.windowsBlock();
+      var reports = parts.phoneReports(windows);
+      // Release 4 (B3): what matters now first and open (participants.js followerTurn nowFirst).
+      var turnView = parts.followerTurn({ slots: windows.slots, nowFirst: true, onReasoningOpen: function () { reports.reasoningOpened(); } });
       // WP4b: what the team has received (its report-backs, its messages and the new information and
       // injects it has been given), read only: the phone follows, the team's terminal writes.
       var received = team.followPanel();
       var receivedCard = el("section", { class: "card follow-card", "aria-label": "What your team has received" }, [el("h2", null, "What your team has received"), el("p", { class: "faint" }, "Read only. Your team's terminal sends messages and records the decision."), received.node]);
+      var intro = el("p", { class: "muted", id: "phoneIntro" });
+      var heading = el("h1", null, "Your team");
+      var waitingNote = el("div", { class: "waiting" }, [el("strong", null, "Please keep this page open."), el("span", null, "The survey will appear here at the end of the session.")]);
       root.appendChild(el("div", { class: "screen follower-phone" }, [
         el("p", { class: "kicker" }, "Participant " + pid + " · " + shape.sideName(me)),
-        el("h1", null, "Your team"),
-        el("p", { class: "muted" }, "This phone follows your team's screen, read only. Your team's own device records everything; here you answer the confidence poll when it opens."),
+        heading,
+        intro,
+        windows.slots.top,
         follow,
         poll.node,
         turnView.node,
         receivedCard,
-        el("div", { class: "waiting" }, [el("strong", null, "Please keep this page open."), el("span", null, "The survey will appear here at the end of the session.")])
+        waitingNote,
+        phoneSignOut()
       ]));
       function update(next) {
         var st = shape.stage(next);
         var step = shape.step(next);
         var n = turnOfStage(st);
         follow.hidden = !n;
+        // Review fixes (PH-2): during a turn the heading gives way and the intro goes below the team's screen,
+        // so what matters now starts straight under the turn and step line; before and after the turns they
+        // are at the top as before.
+        heading.hidden = !!n;
+        if (n && intro.nextElementSibling !== waitingNote) waitingNote.parentNode.insertBefore(intro, waitingNote);
+        else if (!n && heading.nextElementSibling !== intro) heading.parentNode.insertBefore(intro, heading.nextElementSibling);
         setText(turnLine, n ? stageName(st) + (step && step.step ? " · Step: " + stepLabel(step.step) : "") : "");
         steps.set(n ? step : null);
         receivedCard.hidden = !n;
-        if (n) received.set(team.followDataOfGroup(next));
+        // Release 4 (B3; the audit's F6): once this turn's report-back is published it is what matters now: the
+        // card of what the team has received comes first, with that report-back open; until then it stays below.
+        var rbNow = !!(n && next.statementsReleased && (next.statementsReleased[n] || next.statementsReleased[String(n)]));
+        if (n) received.set(team.followDataOfGroup(next), { openTurn: rbNow ? n : null });
+        if (rbNow && receivedCard.nextElementSibling !== turnView.node) turnView.node.parentNode.insertBefore(receivedCard, turnView.node);
+        else if (!rbNow && turnView.node.nextElementSibling !== receivedCard) receivedCard.parentNode.insertBefore(turnView.node, receivedCard);
+        receivedCard.setAttribute("data-now", rbNow ? "reportback" : "");
         poll.set(next);
+        // The windows first, so their slots are filled when the team's screen places them.
+        windows.set(next);
         turnView.set(next);
+        reports.set(next);
+        // Release 3, second fix round (main reader N3): the line is chosen from facts about the session that
+        // every payload carries from the first (privateAnswers; the poll's mode), not from the seat's own
+        // windows block, which comes only once the seat has consented and is bound.
+        var lead = "This phone follows your team's screen, read only. Your team's own device records everything";
+        setText(intro, next.privateAnswers || next.windows ? lead + "; here you answer your own questions, on your own, when they open." : next.poll && next.poll.mode === "individual" ? lead + "; here you answer the confidence poll when it opens." : lead + ".");
       }
       update(me);
       return { update: update };
     });
     return updateScreen(ctx, me);
+  }
+
+  // Release 4 (B4): this phone's own Sign out. It ends the phone's sign-in on the server (POST /api/signout) and
+  // forgets it in this browser; the table number stays held for that ended sign-in until the facilitators free it.
+  function phoneSignOut() {
+    var b = UI.confirmButton("Sign out of this phone", "Sign this phone out? To come back you will need the code again, and the facilitators must free your table number for you.", function () {
+      var done = function () { auth.signOut(); navigate("p"); };
+      api("POST", "/api/signout", {}).then(done, done);
+    }, { class: "btn-quiet btn-small", yesLabel: "Sign out" });
+    return el("div", { class: "actions phone-signout", id: "phoneSignOut" }, [b]);
   }
 
   // The phone's waiting screen without the follower view (follower_view off): the screen of before
@@ -2803,7 +3631,8 @@
         follow,
         poll.node,
         receivedCard,
-        el("div", { class: "waiting" }, [el("strong", null, "Please keep this page open."), el("span", null, "The survey will appear here at the end of the session.")])
+        el("div", { class: "waiting" }, [el("strong", null, "Please keep this page open."), el("span", null, "The survey will appear here at the end of the session.")]),
+        phoneSignOut()
       ]));
       function update(next) {
         var st = shape.stage(next);
@@ -2831,7 +3660,7 @@
       var go = el("button", { type: "button", class: "btn btn-primary", id: "onboardingContinue" }, "Continue");
       go.addEventListener("click", function () {
         go.disabled = true;
-        store.set(participantKey("onboarding"), "1");
+        store.set(participantKey("onboarding"), "1"); phoneKeep.save();
         parts.logOpening("phone", "onboarding_viewed");
         renderParticipantStage(participant.me || me);
       });
@@ -2839,6 +3668,10 @@
         el("p", { class: "kicker" }, "Participant " + pid + " · " + shape.sideName(me)),
         el("h1", null, o.title || "Before you begin"),
         el("div", { class: "card prose" }, parts.onboardingView(o)),
+        // Team screens (16 December 2026, B3): the try-the-controls card (setting practice_card).
+        // Release 4 (main screen first, A9): only on a phone that will answer a slider (its own poll, or
+        // private answers); a phone that only follows has nothing to practise.
+        me.practiceCard && (me.privateAnswers || (me.poll && me.poll.mode === "individual")) ? parts.practiceCard("practice") : null,
         el("div", { class: "actions" }, [go])
       ]));
     });
@@ -2857,21 +3690,48 @@
       var box = el("input", { type: "checkbox", id: "consentBox" });
       var error = el("div", { class: "notice is-error", role: "alert" });
       var button = el("button", { type: "button", class: "btn btn-primary" }, "I consent");
-      function fill(t) {
+      var tickCard = el("div", { class: "card" }, [el("label", { class: "choice", for: "consentBox" }, [box, el("span", null, "I have read the information above and I agree to take part.")]), error, el("div", { class: "actions" }, [button])]);
+      // Small items (S1): in a rehearsal with no approved wording loaded, the server's stand-in takes the
+      // wording's place, with one button to carry on and no tick box; it is recorded as the stand-in.
+      var standIn = null;
+      var standError = el("div", { class: "notice is-error", role: "alert" });
+      var standButton = el("button", { type: "button", class: "btn btn-primary", id: "consentStandInGo" });
+      var standCard = el("div", { class: "card", hidden: true }, [standError, el("div", { class: "actions" }, [standButton])]);
+      function fill(t, stand) {
         UI.clear(holder);
-        holder.appendChild(el("h2", null, "Consent"));
-        if (t) holder.appendChild(UI.paras(t));
-        else holder.appendChild(el("div", { class: "notice is-error", role: "alert" }, "The consent text for this session has not been supplied. Please ask the facilitator before continuing."));
+        standIn = !t && stand ? stand : null;
+        holder.classList.toggle("consent-stand-in", !!standIn);
+        if (standIn) {
+          holder.setAttribute("id", "consentStandIn");
+          if (standIn.kicker) holder.appendChild(el("p", { class: "kicker" }, standIn.kicker));
+          holder.appendChild(el("h2", null, standIn.heading));
+          holder.appendChild(el("div", { class: "notice" }, UI.paras(standIn.text)));
+          standButton.textContent = standIn.button;
+        } else {
+          holder.removeAttribute("id");
+          holder.appendChild(el("h2", null, "Consent"));
+          if (t) holder.appendChild(UI.paras(t));
+          else holder.appendChild(el("div", { class: "notice is-error", role: "alert" }, "The consent text for this session has not been supplied. Please ask the facilitator before continuing."));
+        }
+        tickCard.hidden = !!standIn;
+        standCard.hidden = !standIn;
         box.disabled = !t;
         button.disabled = !t;
       }
-      fill(text);
-      if (!text) loadForms().then(function (forms) { if (forms.consentText) fill(forms.consentText); }).catch(function () { /* placeholder stays */ });
+      fill(text, shape.consentStandIn(me));
+      if (!text) loadForms().then(function (forms) { if (forms.consentText || forms.consentStandIn) fill(forms.consentText || "", forms.consentStandIn || null); }).catch(function () { /* placeholder stays */ });
+      standButton.addEventListener("click", function () {
+        standButton.disabled = true;
+        api("POST", "/api/participant/consent", { participant: pid, consented: true, standIn: true }).then(function () {
+          store.set(participantKey("consent"), "1"); phoneKeep.save();
+          renderParticipantStage(participant.me || me);
+        }, function (err) { standError.textContent = err.message; standButton.disabled = false; });
+      });
       button.addEventListener("click", function () {
         if (!box.checked) { error.textContent = "Tick the box to confirm you consent."; return; }
         button.disabled = true;
         api("POST", "/api/participant/consent", { participant: pid, consented: true }).then(function () {
-          store.set(participantKey("consent"), "1");
+          store.set(participantKey("consent"), "1"); phoneKeep.save();
           UI.announce("Consent recorded.");
           renderParticipantStage(participant.me || me);
         }, function (err) { error.textContent = "Could not record consent: " + err.message; button.disabled = false; });
@@ -2880,7 +3740,8 @@
         el("p", { class: "kicker" }, "Participant " + pid),
         el("h1", null, "Before you take part"),
         holder,
-        el("div", { class: "card" }, [el("label", { class: "choice", for: "consentBox" }, [box, el("span", null, "I have read the information above and I agree to take part.")]), error, el("div", { class: "actions" }, [button])])
+        tickCard,
+        standCard
       ]));
     });
   }
@@ -2952,15 +3813,15 @@
           if (missing.length) { UI.clear(error); UI.append(error, [el("p", null, "Please answer: "), UI.list(missing)]); return; }
           button.disabled = true;
           api("POST", "/api/participant/baseline", { participant: pid, answers: answers }).then(function () {
-            store.set(participantKey("baseline"), "1");
+            store.set(participantKey("baseline"), "1"); phoneKeep.save();
             UI.announce("Answers recorded.");
             renderParticipantStage(participant.me || me);
           }, function (err) {
-            if (err.status === 409) { store.set(participantKey("baseline"), "1"); renderParticipantStage(participant.me || me); return; }
+            if (err.status === 409) { store.set(participantKey("baseline"), "1"); phoneKeep.save(); renderParticipantStage(participant.me || me); return; }
             error.textContent = "Could not save: " + err.message; button.disabled = false;
           });
         });
-        if (!items.length) { store.set(participantKey("baseline"), "1"); renderParticipantStage(participant.me || me); return; }
+        if (!items.length) { store.set(participantKey("baseline"), "1"); phoneKeep.save(); renderParticipantStage(participant.me || me); return; }
         holder.appendChild(form);
       }, function (err) { holder.appendChild(el("div", { class: "notice is-error" }, "Could not load the questions: " + err.message)); });
     });
@@ -2998,7 +3859,7 @@
           if (missing.length) { UI.clear(error); UI.append(error, [el("p", null, "Please answer: "), UI.list(missing)]); error.scrollIntoView({ block: "nearest" }); return; }
           button.disabled = true;
           api("POST", "/api/participant/survey", { participant: pid, answers: answers, written: writtenAnswers }).then(function () {
-            store.set(participantKey("survey"), "1");
+            store.set(participantKey("survey"), "1"); phoneKeep.save();
             UI.announce("Survey submitted.");
             renderThankYou(participant.me || me);
           }, function (err) { error.textContent = "Could not submit: " + err.message; button.disabled = false; });
@@ -3056,7 +3917,9 @@
     var path = parsed.path.split("/");
     clearTopBar();
     if (path[1] === "new") return renderConsoleNew();
-    if (path[1] === "session" && path[2]) return renderConsoleSession(path[2]);
+    // Console simplification (16 December 2026): the view ("run" or "all") and the Run view's tab may
+    // follow the session id in the address: #console/session/<id>/all, #console/session/<id>/run/messages.
+    if (path[1] === "session" && path[2]) return renderConsoleSession(path[2], path[3], path[4]);
     // WP3b: runs (the same two teams playing one or two scenarios, one session each).
     if (path[1] === "runs" && path[2] === "new") return renderConsoleRunNew();
     if (path[1] === "runs" && path[2] && path[3] === "cards") return renderConsoleRunCards(path[2]);
@@ -3079,7 +3942,7 @@
           steps
         ]),
         consoleNav(), contentProblemsBanner(),
-        el("p", { class: "notice", id: "preflightLink" }, ["Before a session with participants, run the ", el("a", { href: "#console/preflight" }, "pre-flight check"), ": the model, its speed through the public address, zero data retention, consent wording, content and where the records are kept."]),
+        el("p", { class: "notice", id: "preflightLink" }, ["Before a session with participants, run the ", el("a", { href: "#console/preflight" }, "pre-flight check"), ": the model, one model for every answer, its speed through the public address, the data-retention basis, consent wording, content and where the records are kept."]),
         table]));
       api("GET", "/api/health").then(function (h) { server.textContent = "Lab server online · version " + ((h && h.version) || "unknown") + " · commit " + ((h && h.commit) || "unknown"); }, function () { server.textContent = "The lab server is not answering."; });
       return { table: table, last: null };
@@ -3184,7 +4047,10 @@
         var turnEngine = turnEngineControls("run");
         turnEngine.load("B", null);
         var clockWarning = clockDefaults("run", minutes, expiry, turnEngine);
-        var groupSize = el("input", { type: "number", id: "runGroupSize", min: "1", max: "12", value: "6" });
+        var groupSize = el("input", { type: "number", id: "runGroupSize", min: "1", max: "12", value: "8" });
+        // Release 4 (main screen first, A9; the audit's F8, F16): phones follow only unless Control chooses
+        // otherwise; groups of up to eight. Sent explicitly (poll_mode).
+        var phonesChoice = phonesChoiceRow("runPhones");
         var observerScope = radioRow("runObserverScope", "Observers see", [{ value: "own_side", label: "Their own side only (default)" }, { value: "both", label: "Both sides" }], "own_side");
         var rehearsal = el("input", { type: "checkbox", id: "runRehearsal" });
         var timeScale = el("input", { type: "number", id: "runTimeScale", min: "0.05", max: "1", step: "0.05", value: "1" });
@@ -3195,14 +4061,16 @@
         var error = el("div", { class: "notice is-error", role: "alert" });
         var submit = el("button", { type: "submit", class: "btn btn-primary" }, "Create run");
         var form = el("form", { class: "screen" }, [
-          el("div", { class: "card" }, [UI.field("Run label (for your records)", label), el("div", { class: "grid-2" }, [UI.field("First team", team1, { help: "A label such as Team 1, never a participant's name." }), UI.field("Second team", team2, { help: "A label such as Team 2, never a participant's name." })])]),
-          first.node,
-          el("label", { class: "choice", for: "runWithSecond" }, [withSecond, el("span", null, "A second scenario, played after the first by the same teams")]),
-          second.node,
-          el("div", { class: "card" }, [condition.node, el("label", { class: "choice", for: "runChat" }, [chat, el("span", null, "Condition C: allow 'Ask the assistant'")])]),
-          el("div", { class: "card" }, [UI.field("Turn length (minutes)", minutes, { help: "The turn's only deadline. By default the sum of the steps' suggested minutes, so the turn ends at the end of the commit step." }), expiry.node, clockWarning, turnEngine.node]),
-          el("div", { class: "card" }, [el("h2", null, "Settings"), UI.field("Group size (people per table)", groupSize), observerScope.node,
-            el("label", { class: "choice", for: "runRehearsal" }, [rehearsal, el("span", null, "Rehearsal: every export row is stamped rehearsal, so its data can never be taken for research data")]), timeScaleField]),
+          formGroup("The teams, the scenarios and the condition", [UI.field("Run label (for your records)", label), el("div", { class: "grid-2" }, [UI.field("First team", team1, { help: "A label such as Team 1, never a participant's name." }), UI.field("Second team", team2, { help: "A label such as Team 2, never a participant's name." })]),
+            first.node,
+            el("label", { class: "choice", for: "runWithSecond" }, [withSecond, el("span", null, "A second scenario, played after the first by the same teams")]),
+            second.node,
+            condition.node,
+            el("label", { class: "choice", for: "runRehearsal" }, [rehearsal, el("span", null, "Rehearsal: every export row is stamped rehearsal, so its data can never be taken for research data")]),
+            el("p", { class: "muted small form-note", id: "runRehearsalNote" }, REHEARSAL_NOTE), timeScaleField], "runGroupScenario"),
+          formGroup("Timing", [turnEngine.turnsNote, UI.field("Turn length (minutes)", minutes, { help: "The turn's only deadline. By default the sum of the steps' suggested minutes, so the turn ends at the end of the commit step." }), expiry.node, clockWarning, turnEngine.node], "runGroupTiming"),
+          formGroup("Who decides and channels", [el("p", { class: "muted small form-note" }, DECIDES_NOTE), UI.field("Group size (people per table)", groupSize), phonesChoice.node, observerScope.node], "runGroupChannels"),
+          formGroup("The live system (condition C)", [el("label", { class: "choice", for: "runChat" }, [chat, el("span", null, "Condition C: allow 'Ask the assistant'")])], "runGroupLive"),
           error,
           el("div", { class: "actions" }, [submit])
         ]);
@@ -3211,7 +4079,7 @@
           error.textContent = "";
           var t1 = team1.value.trim(), t2 = team2.value.trim();
           if (!t1 || !t2 || t1 === t2) { error.textContent = "Give the two teams different labels, such as Team 1 and Team 2."; return; }
-          var settings = { observer_scope: observerScope.value(), rehearsal: rehearsal.checked };
+          var settings = { observer_scope: observerScope.value(), rehearsal: rehearsal.checked, poll_mode: phonesChoice.value() };
           if (rehearsal.checked) {
             var scale = Number(timeScale.value);
             if (!(scale >= 0.05 && scale <= 1)) { error.textContent = "The time scale must be a number from 0.05 to 1."; timeScale.focus(); return; }
@@ -3226,7 +4094,7 @@
           api("POST", "/api/runs", {
             label: label.value.trim(), teams: [t1, t2], scenarios: list, condition: condition.value(), mode: "duel",
             timer: { turnMinutes: Number(minutes.value) || 26, expiry: expiry.value() }, ai: aiSettings, assistant: aiSettings,
-            groupSize: Number(groupSize.value) || 6, settings: settings
+            groupSize: Number(groupSize.value) || 8, settings: settings
           }).then(function (res) {
             navigate("console/runs/" + encodeURIComponent(res.run.id));
           }, function (err) {
@@ -3333,6 +4201,12 @@
     });
   }
 
+  // Console simplification (16 December 2026): the New session and New run forms group their fields under
+  // plain headings, and say on the form what a rehearsal is and what keeps its default. No default changes.
+  function formGroup(title, children, id) { return el("section", { class: "card form-group", id: id || null }, [el("h2", null, title)].concat(children)); }
+  var REHEARSAL_NOTE = "A rehearsal is a practice run, never research data: every export row is stamped rehearsal; its clocks can run faster (the time scale); play can be reopened from the survey or the debrief at any time, with a reason; and a DRAFT scenario can be played only in a rehearsal unless the server allows DRAFT sessions.";
+  var DECIDES_NOTE = "The team decides (its authority), and the hotline, requests for information and messages to a third party keep their defaults. Each can be changed on the session's Settings card: the authority and the scope of requests for information until Turn 1 opens, the other channels at any time.";
+
   function renderConsoleNew() {
     setPoll(null);
     show("console:new", function (root) {
@@ -3366,14 +4240,18 @@
         var chat = el("input", { type: "checkbox", id: "newChat", checked: true });
         var seed = el("input", { type: "text", id: "newSeed", value: "" });
         var label = el("input", { type: "text", id: "newLabel", maxlength: "120" });
-        var groupSize = el("input", { type: "number", id: "newGroupSize", min: "1", max: "12", value: "6" });
+        var groupSize = el("input", { type: "number", id: "newGroupSize", min: "1", max: "12", value: "8" });
+        var phonesChoice = phonesChoiceRow("newPhones");
         // Session settings (lib/settings.js on the server): what observers see, and a rehearsal
         // with its time scale. The rest of the settings table keeps its defaults.
         var observerScope = radioRow("newObserverScope", "Observers see", [{ value: "own_side", label: "Their own side only (default)" }, { value: "both", label: "Both sides" }], "own_side");
         var rehearsal = el("input", { type: "checkbox", id: "newRehearsal" });
         var timeScale = el("input", { type: "number", id: "newTimeScale", min: "0.05", max: "1", step: "0.05", value: "1" });
         var timeScaleField = UI.field("Time scale (rehearsal only; 1 is real time, 0.2 makes a 26-minute turn about 5 minutes)", timeScale, { help: "Multiplies the turn timers, the step times and the verification delay. From 0.05 to 1." });
-        function syncRehearsal() { timeScaleField.hidden = !rehearsal.checked; }
+        function syncRehearsal() {
+          timeScaleField.hidden = !rehearsal.checked;
+          ((liveControls && liveControls.fields) || []).forEach(function (f) { if (f.rehearsalOnly) f.node.hidden = !rehearsal.checked; });
+        }
         rehearsal.addEventListener("change", syncRehearsal); syncRehearsal();
         // The live system (WP2b): who sets the assessment and how the system speaks (condition C),
         // and the model settings under Advanced (condition C and lab mode). Values and defaults come
@@ -3399,13 +4277,17 @@
           }
           table.filter(function (r) { return /^ai\./.test(r.key) && r.type !== "list"; }).forEach(function (r) {
             var built = settingControl("new-" + r.key.replace(/\./g, "-"), r, r.default);
+            // Records and exports (B01): a setting with a value only a rehearsal may hold (the refusal
+            // fallback) is offered only while Rehearsal is ticked, and is not sent otherwise.
+            if (Array.isArray(r.rehearsalOnly)) built.rehearsalOnly = true;
             liveControls.fields.push(built);
             advancedBody.appendChild(built.node);
           });
+          syncRehearsal();
           advancedBody.appendChild(el("p", { class: "muted small" }, "Each field shows the default for a new session. They apply to the model's calls in condition C and to the simulated adversary in lab mode, and they can be changed later from the session's Settings card."));
         }, function () { advanced.hidden = true; });
-        var liveCard = el("div", { class: "card" }, [
-          el("h2", null, "Live AI settings (condition C)"),
+        var liveCard = el("section", { class: "card form-group", id: "newGroupLive" }, [
+          el("h2", null, "The live system (condition C and lab mode)"),
           liveSystem,
           el("label", { class: "choice", for: "newAutoRelease" }, [autoRelease, el("span", null, "Auto-release generated output without review (a generative panel; the adversary's move in lab mode)")]),
           el("label", { class: "choice", for: "newChat" }, [chat, el("span", null, "Allow 'Ask the assistant'")]),
@@ -3417,19 +4299,65 @@
           liveSystem.hidden = !c;
         }
         condition.onChange(syncLive); mode.onChange(syncLive); syncLive();
+        // Private answers on phones (stage 3, amendment 0.8): offered only once the server lists the setting
+        // (its table of settings, GET /api/settings: a setting not yet released for play is not listed).
+        var phonesHolder = el("div", { id: "newPhonesHolder" });
+        var phonesCard = el("section", { class: "card form-group", id: "newGroupPhones", hidden: true }, [el("h2", null, "Private answers on phones"), phonesHolder]);
+        var phonesRow = null;
+        var PHONE_CHOICES = { off: "Off", smallest: "Two a turn", full: "Four a turn" };
+        var phonesNote = el("p", { class: "muted small form-note", id: "newPhonesNote", role: "status" });
+        // Fix S8: a choice the chosen scenario cannot use (the server's table names those scenarios and why)
+        // is greyed out, with the reason under it.
+        var phonesUnavailable = {};
+        var phonesWhy = el("p", { class: "muted small form-note", id: "newPhonesUnavailable", hidden: true });
+        function syncPhoneChoices() {
+          if (!phonesRow) return;
+          var why = "";
+          Object.keys(PHONE_CHOICES).forEach(function (v) {
+            var input = phonesRow.node.querySelector("input[value='" + v + "']");
+            if (!input) return;
+            var reason = (phonesUnavailable[v] || {})[scenarioSelect.value] || "";
+            input.disabled = !!reason;
+            input.parentNode.classList.toggle("is-disabled", !!reason);
+            if (reason) {
+              why = PHONE_CHOICES[v] + ": " + reason;
+              if (input.checked) { var off = phonesRow.node.querySelector("input[value='off']"); if (off) { off.checked = true; off.dispatchEvent(new Event("change")); } }
+            }
+          });
+          phonesWhy.textContent = why;
+          phonesWhy.hidden = !why;
+        }
+        scenarioSelect.addEventListener("change", syncPhoneChoices);
+        function syncPhones() {
+          var v = phonesRow ? phonesRow.value() : "off";
+          phonesNote.textContent = v === "off"
+            ? "Off: no private questions on the phones. The Phones choice above says whether they also answer the two-question confidence poll."
+            : (v === "smallest"
+              ? "Two a turn: each member answers on their own phone, alone, at the start of each turn and again at the decision. This replaces the two-question confidence poll, which is switched off for this session."
+              : "Four a turn: each member answers on their own phone, alone, four times a turn. This replaces the two-question confidence poll, which is switched off for this session. For now it can be used in a rehearsal only.");
+        }
+        api("GET", "/api/settings?condition=B").then(function (res) {
+          var row = ((res && res.settings) || []).filter(function (r) { return r.key === "phone_windows"; })[0];
+          if (!row) return;
+          phonesRow = radioRow("newPhoneWindows", "Private answers on phones", row.values.filter(function (v) { return PHONE_CHOICES[v]; }).map(function (v) { return { value: v, label: PHONE_CHOICES[v] }; }), row.default);
+          phonesRow.onChange(syncPhones);
+          phonesUnavailable = row.unavailable || {};
+          syncPhoneChoices();
+          UI.append(phonesHolder, [phonesRow.node, phonesWhy, phonesNote, el("p", { class: "muted small form-note" }, "The questions are a draft awaiting sign-off: until then only a rehearsal can use them, whatever the server allows for DRAFT scenarios. Preview content shows them as each side's phones will.")]);
+          syncPhones();
+          phonesCard.hidden = false;
+        }, function () { /* the form works without it */ });
         var error = el("div", { class: "notice is-error", role: "alert" });
         var submit = el("button", { type: "submit", class: "btn btn-primary" }, "Create session");
         var form = el("form", { class: "screen" }, [
-          el("div", { class: "card" }, [UI.field("Scenario", scenarioSelect), condition.node, mode.node, sideHolder]),
-          el("div", { class: "card" }, [UI.field("Turn length (minutes)", minutes, { help: "The turn's only deadline. By default the sum of the steps' suggested minutes, so the turn ends at the end of the commit step." }), expiry.node, clockWarning, turnEngine.node]),
-          liveCard,
-          el("div", { class: "card" }, [UI.field("Label (for your records)", label), UI.field("Seed (recorded; affects nothing yet)", seed), UI.field("Group size (people per table)", groupSize)]),
-          el("div", { class: "card" }, [
-            el("h2", null, "Settings"),
-            observerScope.node,
+          formGroup("The scenario and condition", [UI.field("Scenario", scenarioSelect), condition.node, mode.node, sideHolder, UI.field("Label (for your records)", label),
             el("label", { class: "choice", for: "newRehearsal" }, [rehearsal, el("span", null, "Rehearsal: every export row is stamped rehearsal, so its data can never be taken for research data")]),
-            timeScaleField
-          ]),
+            el("p", { class: "muted small form-note", id: "newRehearsalNote" }, REHEARSAL_NOTE), timeScaleField], "newGroupScenario"),
+          formGroup("Timing", [turnEngine.turnsNote, UI.field("Turn length (minutes)", minutes, { help: "The turn's only deadline. By default the sum of the steps' suggested minutes, so the turn ends at the end of the commit step." }), expiry.node, clockWarning, turnEngine.node], "newGroupTiming"),
+          formGroup("Who decides and channels", [el("p", { class: "muted small form-note" }, DECIDES_NOTE), UI.field("Group size (people per table)", groupSize), phonesChoice.node, observerScope.node], "newGroupChannels"),
+          phonesCard,
+          liveCard,
+          el("details", { id: "newMore" }, [el("summary", null, "Advanced: the seed"), el("div", { class: "details-body" }, [UI.field("Seed (recorded; affects nothing yet)", seed)])]),
           error,
           el("div", { class: "actions" }, [submit])
         ]);
@@ -3440,7 +4368,7 @@
           var s = scenarios.filter(function (x) { return x.id === scenarioSelect.value; })[0];
           var sides = mode.value() === "lab" ? [groupSide.value] : scenarioSides(s).map(function (x) { return x.id; });
           var aiSettings = { autoRelease: autoRelease.checked, chat: chat.checked };
-          var sessionSettings = { observer_scope: observerScope.value(), rehearsal: rehearsal.checked };
+          var sessionSettings = { observer_scope: observerScope.value(), rehearsal: rehearsal.checked, poll_mode: phonesChoice.value() };
           if (rehearsal.checked) {
             var scale = Number(timeScale.value);
             if (!(scale >= 0.05 && scale <= 1)) { error.textContent = "The time scale must be a number from 0.05 to 1."; submit.disabled = false; timeScale.focus(); return; }
@@ -3455,9 +4383,12 @@
           var te = turnEngine.read();
           if (te.error) { error.textContent = te.error; submit.disabled = false; return; }
           Object.assign(sessionSettings, te.value);
+          // A set of private questions replaces the confidence poll (the server refuses both together).
+          if (phonesRow && phonesRow.value() !== "off") { sessionSettings.phone_windows = phonesRow.value(); sessionSettings.poll_mode = "off"; }
           if (condition.value() === "C" || mode.value() === "lab") {
             for (var i = 0; i < liveControls.fields.length; i++) {
               var f = liveControls.fields[i];
+              if (f.rehearsalOnly && !rehearsal.checked) continue;
               var read = f.read();
               if (read.error) { error.textContent = settingLabel(f.row.key) + ": " + read.error; submit.disabled = false; return; }
               if (read.changed) sessionSettings[f.row.key] = read.value;
@@ -3467,7 +4398,7 @@
             scenarioId: scenarioSelect.value, condition: condition.value(), mode: mode.value(), sides: sides,
             timer: { turnMinutes: Number(minutes.value) || 26, expiry: expiry.value() },
             ai: aiSettings, assistant: aiSettings,
-            seed: seed.value.trim(), label: label.value.trim(), groupSize: Number(groupSize.value) || 6,
+            seed: seed.value.trim(), label: label.value.trim(), groupSize: Number(groupSize.value) || 8,
             settings: sessionSettings
           }).then(function (session) {
             navigate("console/session/" + encodeURIComponent(session.id));
@@ -3486,9 +4417,20 @@
   // suggested minutes. Defaults come from the server's settings table (GET /api/settings), for the
   // scenario when there is one (the turns it authors, at most three); a field left at its default
   // is not sent. load(condition, scenarioId) fills it; read() returns { value } or { error }.
-  var TURN_ENGINE_KEYS = ["turns", "timer_autostart", "on_timeout", "timeout_extend_minutes", "step_minutes"];
+  var TURN_ENGINE_KEYS = ["turns", "timer_autostart", "on_timeout", "timeout_extend_minutes", "step_minutes", "turn_minutes_by_turn", "steps_by_turn"];
   function turnEngineControls(prefix) {
     var body = el("div", { class: "details-body" });
+    // Rules and system (A12): how many turns the session will play, said on the form itself and not
+    // only inside Advanced (#newTurnsNote, #runTurnsNote).
+    var turnsNote = el("p", { class: "muted", id: prefix + "TurnsNote", role: "status" });
+    var turnsInfo = null;
+    function sayTurns() {
+      if (!turnsInfo) { turnsNote.textContent = ""; return; }
+      var chosen = turnsInfo.select && turnsInfo.select.value !== "" ? Number(turnsInfo.select.value) : null;
+      if (!turnsInfo.scenario) turnsNote.textContent = chosen ? "Each session of the run will play " + chosen + " turns (a scenario that authors fewer is refused)." : "Each session of the run will play every turn its scenario authors (at most " + turnsInfo.max + ").";
+      else if (chosen && chosen < turnsInfo.authored) turnsNote.textContent = "This session will play " + chosen + " of the " + turnsInfo.authored + " turns the scenario authors.";
+      else turnsNote.textContent = "This session will play " + turnsInfo.authored + " turns: every turn the scenario authors. Change it under Advanced, below.";
+    }
     var node = el("details", { id: prefix + "TurnEngine", class: "turn-engine" }, [el("summary", null, "Advanced: turns, steps and the clock"), body]);
     var fields = [];
     var seq = 0;
@@ -3523,7 +4465,16 @@
             var options = [el("option", { value: "" }, scenarioId ? "As the scenario authors (" + row.default + ")" : "As each scenario authors (at most " + row.max + ")")];
             for (var n = Number(row.min); n <= most; n++) options.push(el("option", { value: String(n) }, String(n)));
             var select = el("select", { id: id }, options);
+            select.addEventListener("change", sayTurns);
+            turnsInfo = { scenario: !!scenarioId, authored: Number(row.default), max: Number(row.max), select: select };
             built = { row: row, node: UI.field(settingLabel(key), select), read: function () { return select.value === "" ? { changed: false } : { value: Number(select.value), changed: true }; } };
+          } else if (key === "turn_minutes_by_turn" || key === "steps_by_turn") {
+            // Rules and system (A9): a turn's own length and step times, empty by default; only the
+            // turns the scenario authors are offered (a run: as many as any scenario may author).
+            var played = scenarioId && turnsInfo ? turnsInfo.authored : Number(MAX_TURNS_OFFERED);
+            var offered = Object.assign({}, row, { keys: (row.keys || []).filter(function (k) { return Number(k) <= played; }) });
+            built = settingControl(id, offered, {});
+            built.row = row;
           } else if (row.type === "boolean") {
             var box = el("input", { type: "checkbox", id: id, checked: row.default === true });
             built = { row: row, node: el("label", { class: "choice", for: id }, [box, el("span", null, settingLabel(key) + " (default " + settingValueText(key, row.default) + ")")]), read: function () { return { value: box.checked, changed: box.checked !== row.default }; } };
@@ -3533,7 +4484,8 @@
           fields.push(built);
           body.appendChild(built.node);
         });
-        body.appendChild(el("p", { class: "muted small" }, "Steps are guidance shown beside the turn clock; the turn clock is the only deadline. In a rehearsal the time scale shortens the steps and the clock alike. Each of these can be changed later from the session's Settings card, the number of turns only before Turn 1 opens."));
+        body.appendChild(el("p", { class: "muted small" }, "Steps are guidance shown beside the turn clock; the turn clock is the only deadline. In a rehearsal the time scale shortens the steps and the clock alike. A turn's own length and step times are optional: leave them empty and every turn uses the turn length above and the step times here. Each of these can be changed later from the session's Settings card, the number of turns only before Turn 1 opens."));
+        sayTurns();
         changed();
       }, function () { if (mine === seq) node.hidden = true; });
     }
@@ -3546,8 +4498,32 @@
       }
       return { value: out };
     }
-    return { node: node, load: load, read: read, stepSum: stepSum, onChange: function (fn) { listeners.push(fn); } };
+    // Console polish (D9): the turns whose step times add up to more than the turn's own length, as the
+    // form now stands (the session's Settings card says the same from the server: steps.js stepOverruns).
+    // A turn with no length of its own takes `sessionMinutes`; a step with no time of its own for the turn
+    // takes the session's step time.
+    function overruns(sessionMinutes) {
+      var num = function (id) { var i = document.getElementById(id); if (!i || String(i.value).trim() === "") return null; var v = Number(i.value); return isFinite(v) ? v : null; };
+      var played = turnsInfo ? (turnsInfo.select && turnsInfo.select.value !== "" ? Number(turnsInfo.select.value) : (turnsInfo.scenario ? turnsInfo.authored : MAX_TURNS_OFFERED)) : 0;
+      var out = [];
+      for (var n = 1; n <= played; n++) {
+        var length = num(prefix + "-turn_minutes_by_turn-" + n);
+        if (length === null) length = Number(sessionMinutes);
+        var sum = 0;
+        ["situation", "assessment", "deliberate", "commit"].forEach(function (k) {
+          var v = num(prefix + "-steps_by_turn-" + n + "-" + k);
+          if (v === null) v = num(prefix + "-step_minutes-" + k);
+          sum += v || 0;
+        });
+        sum = Math.round(sum * 100) / 100;
+        if (isFinite(length) && length > 0 && sum > length) out.push({ turn: n, turnMinutes: length, stepMinutes: sum, own: num(prefix + "-turn_minutes_by_turn-" + n) !== null || ["situation", "assessment", "deliberate", "commit"].some(function (k) { return num(prefix + "-steps_by_turn-" + n + "-" + k) !== null; }) });
+      }
+      return out;
+    }
+    return { node: node, turnsNote: turnsNote, load: load, read: read, stepSum: stepSum, overruns: overruns, onChange: function (fn) { listeners.push(fn); } };
   }
+  // The most turns a session may play (the server's limit; the by-turn fields of a run offer them all).
+  var MAX_TURNS_OFFERED = 3;
 
   // The expiry choices of the New session and New run forms (Lock first is not implied: the default is
   // passed to radioRow).
@@ -3567,6 +4543,10 @@
       var lines = [];
       var m = Number(minutes.value);
       if (sum && m > 0 && m < sum) lines.push("This turn is shorter than the steps' suggested times (" + sum + " minutes): the clock runs out before the end of the commit step.");
+      // Console polish (D9): a turn with its own length or step times (Advanced) whose step times add up to
+      // more than that turn lasts, as the session's Settings card warns once it is created.
+      var own = turnEngine.overruns ? turnEngine.overruns(m).filter(function (o) { return o.own; }) : [];
+      if (own.length) lines.push(own.map(function (o) { return "Turn " + o.turn + " lasts " + o.turnMinutes + " minutes, but its step times add up to " + o.stepMinutes + "."; }).join(" ") + " The step guidance will promise more time than the clock gives. Shorten that turn's step times (A turn's own step times) or lengthen the turn.");
       if (expiry.value() !== "lock") lines.push((expiry.value() === "flag" ? "Under Flag" : "Under None") + " nothing is committed when the clock runs out, so the timeout setting (Advanced: what the lock expiry commits) never acts: it applies under Lock only (amendments 2 and 4).");
       warning.textContent = lines.join(" ");
       warning.hidden = !lines.length;
@@ -3576,6 +4556,13 @@
     turnEngine.onChange(sync);
     sync();
     return warning;
+  }
+
+  // Release 4 (main screen first, A9): the New session and New run forms' one choice for phones. Follow
+  // only (poll_mode off, the default) or follow and answer the two confidence questions each turn
+  // (individual). The scribe's poll and the private answers stay where they were (Settings; the card above).
+  function phonesChoiceRow(name) {
+    return radioRow(name, "Phones", [{ value: "off", label: "Follow only: each phone shows the group's key information; the group records on its main screen (default)" }, { value: "individual", label: "Follow, and answer two questions each turn on the phone" }], "off");
   }
 
   function radioRow(name, legend, options, initial) {
@@ -3637,6 +4624,13 @@
     // assistant = { side: { turn: [{ role, text, t }] } }.
     assistant: function (s, side, turn) { return (s.assistant && s.assistant[side] && s.assistant[side][turn]) || []; },
     provider: function (s) { return (s.ai && s.ai.provider) || ""; },
+    // Verification fixes (F4): the red badge follows the provider that answers the session's calls now
+    // (as the Live cards do, B4), and still says when the session was made on the mock.
+    mockBadge: function (s) {
+      var made = (s.ai && s.ai.provider) || "", now = (s.providerNow && s.providerNow.name) || made;
+      if (now === "mock") return "MOCK PROVIDER";
+      return made === "mock" ? "MADE ON THE MOCK PROVIDER" : "";
+    },
     // The model id the session calls (ai.model, stored at creation; null for the mock).
     model: function (s) { return (s.ai && s.ai.model) || ""; },
     // links = { group: { side: url }, participants: { side: url }, observer: { side: url } }.
@@ -3650,7 +4644,20 @@
     return base + (participantFlag ? "#p" : "");
   }
 
-  function renderConsoleSession(id) {
+  // Console simplification (16 December 2026): the session page has two views of the same cards. "Run"
+  // (the default; lab/console-run.js) shows a status strip, the one next action with the card it needs,
+  // "Needs you" and tabs; "All controls" is the page as it was, every section in one column. Each card is
+  // one node, moved between the views and tabs and never rebuilt by the move, so typing, an open
+  // confirmation and the hold-while-editing rule are the same in both. The view and the tab are kept in
+  // this tab's sessionStorage and may be given in the address after the session id.
+  var CONSOLE_VIEWS = { run: true, all: true };
+  function consoleViewOf(id, viewArg, tabArg) {
+    var view = CONSOLE_VIEWS[viewArg] ? viewArg : (CONSOLE_VIEWS[store.get("console.view")] ? store.get("console.view") : "run");
+    var tab = tabArg || store.get("console.tab." + id) || "run";
+    return { view: view, tab: tab };
+  }
+
+  function renderConsoleSession(id, viewArg, tabArg) {
     var ctx = show("console:session:" + id, function (root) {
       root.classList.add("is-wide");
       var parts = {
@@ -3664,51 +4671,56 @@
         ai: el("div", { class: "screen" }), live: el("div", { class: "card", id: "liveSystem" }), fallbacks: el("div", { class: "card", id: "modelFallbacks" }),
         // WP5b (lab/control.js): the live strip, the team devices, notices, the poll's returns and the debrief reveal.
         liveStrip: el("div", { class: "card", id: "consoleLive" }), devices: el("div", { class: "card", id: "consoleDevices" }), notices: el("div", { class: "card", id: "consoleNotices" }),
+        // Private answers on phones (stage 3, lab/control.js): only in a session that uses them.
+        phones: el("div", { class: "card", id: "consolePhones", hidden: true }),
         polls: el("div", { class: "card", id: "consolePolls" }), reveal: el("div", { class: "card", id: "consoleReveal" }),
         adversary: el("div", { class: "screen" }), transcripts: el("div", { class: "side-cols" }),
-        survey: el("div", { class: "card" }), settings: el("div", { class: "card" }), exports: el("div", { class: "card" }), close: el("div", { class: "card" }), debrief: el("div")
+        survey: el("div", { class: "card" }), settings: el("div", { class: "card" }), exports: el("div", { class: "card" }), close: el("div", { class: "card" }), debrief: el("div"),
+        // Console simplification: the Run view's own parts (lab/console-run.js): the status strip, the next
+        // action, "Needs you", the earlier turns' records folded under Records, and where observers' notes are.
+        strip: el("div", { class: "card run-strip", id: "runStrip" }), next: el("div", { class: "card run-next", id: "runNext" }),
+        needs: el("div", { class: "card run-needs", id: "runNeeds" }), earlier: el("div", { class: "card", id: "runEarlier" }), notesNote: el("div", { class: "card", id: "runNotesNote" })
       };
-      root.appendChild(el("div", { class: "screen" }, [
-        el("p", { class: "kicker" }, "Facilitator console"), parts.head, consoleNav(), parts.status,
-        el("h2", { class: "section-head" }, "Live"), parts.liveStrip,
-        el("h2", { class: "section-head" }, "Codes and links"), parts.codes,
-        el("h2", { class: "section-head" }, "Team devices"), parts.devices,
-        el("h2", { class: "section-head" }, "Stage"), parts.stage,
-        el("h2", { class: "section-head" }, "Steps"), parts.steps,
-        el("h2", { class: "section-head" }, "Timer"), parts.timer,
-        el("h2", { class: "section-head" }, "Hotline"), parts.hotline,
-        el("h2", { class: "section-head" }, "Questions and requests"), parts.queue, parts.answered,
-        el("h2", { class: "section-head" }, "Live drafts"), parts.drafts,
-        el("h2", { class: "section-head" }, "Confidence poll"), parts.polls,
-        el("h2", { class: "section-head" }, "Inject"), parts.inject,
-        el("h2", { class: "section-head" }, "Notices"), parts.notices,
-        el("h2", { class: "section-head" }, "Branch"), parts.branch,
-        el("h2", { class: "section-head" }, "Adjudication"), parts.adjudication,
-        el("h2", { class: "section-head" }, "Claims"), parts.claims,
-        el("h2", { class: "section-head" }, "Assessment shifts"), parts.shifts,
-        el("h2", { class: "section-head" }, "AI review"), parts.ai,
-        el("h2", { class: "section-head" }, "Live system"), parts.live,
-        el("h2", { class: "section-head" }, "Model fallbacks"), parts.fallbacks,
-        el("h2", { class: "section-head" }, "Adversary move"), parts.adversary,
-        el("h2", { class: "section-head" }, "Assistant transcripts"), parts.transcripts,
-        el("h2", { class: "section-head" }, "Survey"), parts.survey,
-        el("h2", { class: "section-head" }, "Debrief reveal"), parts.reveal,
-        el("h2", { class: "section-head" }, "Settings"), parts.settings,
-        el("h2", { class: "section-head" }, "Exports"), parts.exports,
-        el("h2", { class: "section-head" }, "Close"), parts.close,
-        parts.debrief
+      // "All controls": the sections in the order the page has always had.
+      var allOrder = [
+        ["Live", ["liveStrip"]], ["Codes and links", ["codes"]], ["Team devices", ["devices"]], ["Phones", ["phones"]], ["Stage", ["stage"]], ["Steps", ["steps"]], ["Timer", ["timer"]],
+        ["Hotline", ["hotline"]], ["Questions and requests", ["queue", "answered"]], ["Live drafts", ["drafts"]], ["Confidence poll", ["polls"]], ["Inject", ["inject"]],
+        ["Notices", ["notices"]], ["Branch", ["branch"]], ["Adjudication", ["adjudication"]], ["Claims", ["claims"]], ["Assessment shifts", ["shifts"]], ["AI review", ["ai"]],
+        ["Live system", ["live"]], ["Model fallbacks", ["fallbacks"]], ["Adversary move", ["adversary"]], ["Assistant transcripts", ["transcripts"]], ["Survey", ["survey"]],
+        ["Debrief reveal", ["reveal"]], ["Settings", ["settings"]], ["Exports", ["exports"]], ["Close", ["close"]], [null, ["debrief"]]
+      ];
+      var allNodes = [];
+      allOrder.forEach(function (sec) {
+        // Private answers on phones (stage 3): the Phones heading is shown only beside its card (lab/control.js).
+        if (sec[0]) allNodes.push(el("h2", { class: "section-head", id: sec[1][0] === "phones" ? "allHead-phones" : null, hidden: sec[1][0] === "phones" ? true : null }, sec[0]));
+        sec[1].forEach(function (name) { allNodes.push(parts[name]); });
+      });
+      var allTop = el("div", { class: "console-all-top" });
+      var allBox = el("div", { class: "screen console-all", id: "allControls" });
+      var runBox = el("div", { class: "screen console-run", id: "runView" });
+      var park = el("div", { class: "console-park", hidden: true });
+      // Only the chosen view is in the document: the other is detached, so nothing of it is read or found twice.
+      var viewHolder = el("div", { class: "screen console-views" });
+      var built = { id: id, parts: parts, views: {}, cardBoxes: {}, statuses: {}, timerLeft: null, sideClocks: {}, runningCommit: null };
+      var initial = consoleViewOf(id, viewArg, tabArg);
+      built.run = runViewUI().build(built, { allTop: allTop, allBox: allBox, allNodes: allNodes, runBox: runBox, park: park, viewHolder: viewHolder, view: initial.view, tab: initial.tab });
+      root.appendChild(el("div", { class: "screen console-session" }, [
+        el("p", { class: "kicker" }, "Facilitator console"), allTop, consoleNav(), parts.status, built.run.switcher, viewHolder
       ]));
-      var built = { parts: parts, views: {}, cardBoxes: {}, statuses: {}, timerLeft: null, sideClocks: {}, runningCommit: null };
+      built.run.layout(null);
       // The Timer card's remaining time is written in place, every second, so the card itself is
       // not redrawn by the countdown (the top-bar widget's count, and each side's own clock).
       onSecond(parts.timer, function () {
         if (built.timerLeft) built.timerLeft.textContent = timerLeftText(console_.session && console_.session.timer);
         Object.keys(built.sideClocks).forEach(function (side) { built.sideClocks[side](); });
+        if (built.runClock) built.runClock.textContent = timerLeftText(console_.session && console_.session.timer);
       });
       // The commit of the server answering now, beside the one that created the session.
       api("GET", "/api/health").then(function (h) { built.runningCommit = (h && h.commit) || null; }, function () { /* the poll reports the connection */ });
       return built;
     });
+    // The view or the tab given in the address of a page already open (a link, or Back).
+    if (viewArg || tabArg) { var wanted = consoleViewOf(id, viewArg, tabArg); ctx.run.select(wanted.view, wanted.tab); }
     setPoll(function (signal) {
       return api("GET", "/api/sessions/" + encodeURIComponent(id), undefined, { signal: signal }).then(function (session) {
         console_.session = session;
@@ -3829,9 +4841,9 @@
   // The Timer card's remaining time: the top-bar widget's count while the clock runs.
   function timerLeftText(t) {
     t = t || {};
-    if (t.expired || t.expiredAt || (t.running && timer.isExpired())) return "Time is up";
-    if (t.paused) return "Paused, " + UI.mmss(typeof t.remainingSeconds === "number" ? t.remainingSeconds : timer.remaining()) + " left";
-    if (t.running) return UI.mmss(timer.remaining());
+    if (t.expired || t.expiredAt || (t.running && consoleClock.isExpired())) return "Time is up";
+    if (t.paused) return "Paused, " + UI.mmss(typeof t.remainingSeconds === "number" ? t.remainingSeconds : consoleClock.remaining()) + " left";
+    if (t.running) return UI.mmss(consoleClock.remaining());
     return t.endsAt ? "Stopped" : "Not started";
   }
 
@@ -3849,7 +4861,9 @@
     "ai.max_tokens": { label: "Output limit per kind of call (tokens, thinking included)" },
     "ai.timeouts_s": { label: "Time limit per kind of call (seconds)" },
     "ai.chat_first_text_s": { label: "An answer with no text after this many seconds ends" },
-    "ai.fallbacks": { label: "Another model may answer a declined call", values: { "default": "Yes", off: "No" } },
+    "ai.fallbacks": { label: "Another model may answer a declined call (the refusal fallback)", values: { "default": "Yes", off: "No: one model for every answer" } },
+    // Private answers on phones (stage 3, amendment 0.8).
+    phone_windows: { label: "Private answers on phones (replaces the confidence poll)", values: { off: "Off", smallest: "Two a turn", full: "Four a turn (rehearsals only for now)" } },
     "ai.speed": { label: "Model speed", values: { standard: "Standard", fast: "Fast (twice the price)" } },
     "ai.panel_wait_s": { label: "Seconds a team waits for a live panel before the scripted one is served" },
     "ai.scripted_only_sides": { label: "Sides on scripted content only (no model calls)" },
@@ -3867,8 +4881,61 @@
     rfi_per_scenario: { label: "Requests for information per side (third-party messages count)" },
     third_party_enabled: { label: "Teams may send a message to a third party" },
     // Release review fixes (R-01, v:01).
-    statement_rule: { label: "What the other side observes of a public statement", values: { released: "The statement as released (none if declined or not sent)", tone: "The tone chosen on the decision form (sessions before 15 December 2026)" } }
+    statement_rule: { label: "What the other side observes of a public statement", values: { released: "The statement as released (none if declined or not sent)", tone: "The tone chosen on the decision form (sessions before 15 December 2026)" } },
+    // Rules and system (16 December 2026).
+    rfi_scope: { label: "What a suggested answer about the other side may draw on", values: { released: "Released turns only (never the turn in play)", in_play: "Released turns, and the turn in play once the asking side has completed it (sessions before 16 December 2026)" } },
+    reopen_play: { label: "Going back into play from the survey or the debrief", values: { before_answers: "From the survey only, with a reason, until the first survey answer or the debrief (a rehearsal: any time, with a reason)", forced: "Any time, with a reason (sessions before 16 December 2026)" } },
+    "ai.human_challenge_in_materials": { label: "The system is given the analysts' note and the red-team dissent (the team reads both either way)" },
+    "ai.card_in_materials": { label: "The system is given its own card (the card its team reads; sessions before 16 December 2026: not given)" },
+    turn_minutes_by_turn: { label: "A turn's own length, in minutes (optional; an empty turn uses the session's turn length)" },
+    steps_by_turn: { label: "A turn's own step times, in minutes (optional; an empty step uses the step times of the session)" },
+    // Team screen and Spring text (16 December 2026).
+    covert_rung_label: { label: "Teams are told which rung of their ladder the other side does not see" },
+    statement_tone_step: { label: "Where the tone of the public statement is asked", values: { statement: "With the statement (warn, reassure or neither)", decision: "On the decision form, as a lever (sessions before 16 December 2026)" } },
+    // Team screens (16 December 2026).
+    time_notices: { label: "Time notices from the platform to both sides (enabled; minutes before the end of each side's clock; second 0: one notice only)" },
+    arrival_cues: { label: "When something reaches a team: a banner on its screens and a tone on its terminal", values: { on: "Banner and one short tone on the team's terminal", silent: "Banner only, no tone", off: "Neither (sessions before 16 December 2026)" } },
+    practice_card: { label: "A try-the-controls card on the onboarding screen (nothing typed in it is saved or sent)" },
+    // Release 4 (main screen first): the Recorder.
+    recorder: { label: "Recorder: one person at each table records what the group decides on its main screen; the submit asks \u201cAgreed by everyone?\u201d", values: { named: "Named", off: "Off" } }
   };
+  // Console simplification (16 December 2026): the Settings card's groups in the Run view, in the order of
+  // the New session form's headings. A setting the server adds later falls under "Other settings".
+  var SETTING_GROUPS = [
+    ["The session and observers", ["rehearsal", "time_scale", "observer_scope", "writer_device", "follower_view", "follower_sees_questions", "seat_binding", "onboarding", "practice_card", "arrival_cues", "poll_mode", "phone_windows", "counterfactual_rerun"]],
+    ["Timing", ["turns", "turn_minutes_by_turn", "step_minutes", "steps_by_turn", "timer_autostart", "time_notices", "on_timeout", "timeout_extend_minutes", "reopen_play"]],
+    ["Who decides and channels", ["recorder", "authority", "december_fields", "main_reason_required", "statement_rule", "statement_tone_step", "covert_rung_label", "hotline", "rfi_per_scenario", "rfi_scope", "third_party_enabled"]],
+    ["The live system", ["assessment_mode", "dss_register"]]
+  ];
+  function settingGroupOf(key) {
+    for (var i = 0; i < SETTING_GROUPS.length; i++) if (SETTING_GROUPS[i][1].indexOf(key) >= 0) return i;
+    return /^ai\./.test(key) ? 3 : SETTING_GROUPS.length;
+  }
+  function settingGroupsNode(info, rows) {
+    var groups = SETTING_GROUPS.map(function (g) { return { title: g[0], rows: [] }; }).concat([{ title: "Other settings", rows: [] }]);
+    info.forEach(function (row, i) { groups[settingGroupOf(row.key)].rows.push(rows[i]); });
+    return el("div", { class: "screen settings-groups" }, groups.filter(function (g) { return g.rows.length; }).map(function (g) {
+      return el("section", { class: "settings-group" }, [el("h3", null, g.title), el("div", { class: "screen settings-list" }, g.rows)]);
+    }));
+  }
+
+  // Rules and system (16 December 2026, A6): a value that deserves a warning beside its control, on the
+  // New session form and on the Settings card.
+  var SETTING_WARNINGS = {
+    "ai.fallbacks": { "default": "Warning: with this on, another model may answer any call the configured model declines, so the session is no longer answered by one model throughout. Leave it off for research sessions. It takes effect only on a server that allows it (belfer-lab-setup fallbacks on)." }
+  };
+  // The warning line for a setting's control (a select): shown while the chosen value has a warning.
+  function settingWarning(key, control) {
+    var texts = SETTING_WARNINGS[key];
+    if (!texts || !control) return null;
+    var node = el("p", { class: "notice is-error setting-warning", "data-setting-warning": key, role: "status" });
+    function sync() { var text = texts[control.value]; node.textContent = text || ""; node.hidden = !text; }
+    control.addEventListener("change", sync);
+    sync();
+    return node;
+  }
+  // The keys of a by-turn map are turn numbers.
+  function mapKeyLabel(settingKey, k) { return /_by_turn$/.test(settingKey) && /^[1-9]$/.test(String(k)) ? "Turn " + k : String(k); }
   var SETTING_CHANGE = { always: "may change at any time", before_turn1: "may change until Turn 1 opens", never: "fixed when the session was created" };
 
   function settingLabel(key) { return (SETTING_LABELS[key] && SETTING_LABELS[key].label) || key; }
@@ -3879,7 +4946,15 @@
     if (value === null || value === undefined) return "—";
     // A list (sides set to scripted only) and a map (per kind of model call: effort, limits).
     if (Array.isArray(value)) return value.length ? value.join(", ") : "none";
-    if (typeof value === "object") return Object.keys(value).map(function (k) { return k + " " + value[k]; }).join(", ");
+    // Rules and system (A9): a map may be empty (an optional map with nothing set) and may hold maps.
+    if (typeof value === "object") {
+      var keys = Object.keys(value);
+      if (!keys.length) return "not set";
+      return keys.map(function (k) {
+        var v = value[k];
+        return mapKeyLabel(key, k) + " " + (v && typeof v === "object" ? "(" + Object.keys(v).map(function (j) { return j + " " + v[j]; }).join(", ") + ")" : v);
+      }).join(", ");
+    }
     return String(value);
   }
 
@@ -3887,15 +4962,18 @@
   // an enum, a number field for a number, and one of those per key for a map. read() returns
   // { value, changed, error }: for a map only the keys changed from `initial`.
   function settingControl(idBase, row, initial) {
-    function single(id, def, value, label) {
+    // `optional` (rules and system A9, a key of an optional map): the box may be empty, which reads as
+    // null (not set; the server removes the key).
+    function single(id, def, value, label, optional) {
       var control;
       if (def.type === "enum") control = el("select", { id: id }, (def.values || []).map(function (v) { return el("option", { value: v, selected: v === value }, settingValueText(row.key, v)); }));
       // WP4a: a map whose keys differ in type (hotline) names each key's type in `items`; a boolean is a tick box.
       else if (def.type === "boolean") control = el("input", { type: "checkbox", id: id, checked: value === true });
-      else control = el("input", { type: "number", id: id, min: String(def.min), max: String(def.max), step: def.integer ? "1" : "any", value: String(value) });
+      else control = el("input", { type: "number", id: id, min: String(def.min), max: String(def.max), step: def.integer ? "1" : "any", value: value === undefined || value === null ? "" : String(value) });
       function read() {
         if (def.type === "enum") return { value: control.value };
         if (def.type === "boolean") return { value: control.checked };
+        if (optional && control.value.trim() === "") return { value: null };
         var n = Number(control.value);
         if (control.value.trim() === "" || !isFinite(n) || n < def.min || n > def.max || (def.integer && n !== Math.round(n))) return { error: (label ? label + ": " : "") + (def.integer ? "a whole number" : "a number") + " from " + def.min + " to " + def.max + "." };
         return { value: n };
@@ -3903,28 +4981,41 @@
       return { control: control, read: read };
     }
     if (row.type === "map") {
-      var parts = (row.keys || []).map(function (k) {
-        var one = single(idBase + "-" + k, (row.items && row.items[k]) || row.item || {}, initial && initial[k], k);
-        return { key: k, one: one, node: UI.field(k, one.control) };
-      });
-      return {
-        row: row,
-        node: el("fieldset", { class: "setting-map" }, [el("legend", null, settingLabel(row.key))].concat(parts.map(function (p) { return p.node; }))),
-        read: function () {
-          var out = {}, changed = false;
-          for (var i = 0; i < parts.length; i++) {
-            var r = parts[i].one.read();
-            if (r.error) return { error: r.error };
-            if (r.value !== (initial && initial[parts[i].key])) { out[parts[i].key] = r.value; changed = true; }
+      // One field per key; a key whose item is itself a map (steps_by_turn) is a fieldset of its own.
+      // read() gives the keys changed from `initial` (null for a key emptied in an optional map).
+      var mapControl = function (idPrefix, def, init, legend) {
+        var parts = (def.keys || []).map(function (k) {
+          var kdef = (def.items && def.items[k]) || def.item || {};
+          var was = init && init[k] !== undefined ? init[k] : (def.optional ? null : undefined);
+          var name = mapKeyLabel(row.key, k);
+          if (kdef.type === "map") {
+            var sub = mapControl(idPrefix + "-" + k, kdef, init && init[k], name);
+            return { key: k, node: sub.node, read: sub.read };
           }
-          return { value: out, changed: changed };
-        }
+          var one = single(idPrefix + "-" + k, kdef, init && init[k], name, !!def.optional);
+          return { key: k, node: UI.field(name, one.control), read: function () { var r = one.read(); if (r.error) return r; return { value: r.value, changed: r.value !== was }; } };
+        });
+        return {
+          node: el("fieldset", { class: "setting-map" }, [el("legend", null, legend)].concat(parts.map(function (p) { return p.node; }))),
+          read: function () {
+            var out = {}, changed = false;
+            for (var i = 0; i < parts.length; i++) {
+              var r = parts[i].read();
+              if (r.error) return { error: r.error };
+              if (r.changed) { out[parts[i].key] = r.value; changed = true; }
+            }
+            return { value: out, changed: changed };
+          }
+        };
       };
+      var built = mapControl(idBase, row, initial, settingLabel(row.key));
+      return { row: row, node: built.node, read: built.read };
     }
-    var one = single(idBase, row, initial, null);
+    var one = single(idBase, row, initial, null, false);
+    var warning = settingWarning(row.key, one.control);
     return {
       row: row,
-      node: UI.field(settingLabel(row.key) + " (default " + settingValueText(row.key, row.default) + ")", one.control),
+      node: UI.field(settingLabel(row.key) + " (default " + settingValueText(row.key, row.default) + ")", one.control, warning ? { after: warning } : undefined),
       read: function () { var r = one.read(); if (r.error) return r; return { value: r.value, changed: r.value !== initial }; }
     };
   }
@@ -3961,6 +5052,14 @@
     return wrap;
   }
 
+  // The basis recorded on the server for sending session text to the model provider (rules and system,
+  // 16 December 2026): zdr, standard or none. A server from before the record says only whether zero
+  // data retention is confirmed.
+  function retentionBasis(s) {
+    if (s && (s.retentionBasis === "zdr" || s.retentionBasis === "standard" || s.retentionBasis === "none")) return s.retentionBasis;
+    return s && s.zdrConfirmed === true ? "zdr" : "none";
+  }
+
   // The session header's model line (WP2b): the provider and model the session was created with,
   // the model ids that actually served its calls (more than one when the provider's refusal
   // fallback answered some), and the provider the server runs now when a restart changed it.
@@ -3981,6 +5080,32 @@
   // then, so the time since counts as paused; an undone resume pauses it again with the time it had
   // left at the pause; an undone extension takes the extra time away, and under the lock the server
   // refuses if that would run out a side whose decision is not in.
+  // Team screens (16 December 2026, B1): the time notices the platform sent in this turn (setting
+  // time_notices), each side's with the time it went and the time left then, and the marks it skipped
+  // (the server found a mark already passed, so only the nearer one went). Nothing to press: Control's
+  // own Notices card is unchanged.
+  function timeNoticesNode(s) {
+    if (!Array.isArray(s.timeNotices)) return null;
+    var n = turnOfStage(s.stage);
+    var list = s.timeNotices.filter(function (x) { return n && Number(x.turn) === Number(n); });
+    var head = el("h3", null, "Time notices from the platform");
+    if (!list.length) return el("div", { class: "time-notices-sent", id: "timeNoticesSent" }, [head, el("p", { class: "muted small" }, n ? "None sent in Turn " + n + " yet. Each side's screens are told at " + timeMarksText(s) + " before its own clock ends." : "Each side's screens are told at " + timeMarksText(s) + " before its own clock ends.")]);
+    return el("div", { class: "time-notices-sent", id: "timeNoticesSent" }, [head, el("ul", { class: "bullets" }, list.map(function (x) {
+      return el("li", { "data-side": x.side, "data-mark": String(x.mark) }, x.at
+        ? "Sent to " + fshape.sideName(s, x.side) + " at " + String(x.at).slice(11, 19) + " UTC: \u201c" + x.text + "\u201d" + (typeof x.secondsLeft === "number" ? " (" + UI.mmss(x.secondsLeft) + " left on its clock)" : "")
+        // Verification fixes (B6): each reason the server records for a notice not sent has its own sentence.
+        : x.reason === "committed"
+        ? "Not sent to " + fshape.sideName(s, x.side) + ": it had already committed when its " + x.mark + "-minute mark" + UI.onClock(x.mark, (s.timer || {}).timeScale) + " came (" + String(x.skippedAt || "").slice(11, 19) + " UTC)."
+        : "Not sent to " + fshape.sideName(s, x.side) + ": its " + x.mark + "-minute mark" + UI.onClock(x.mark, (s.timer || {}).timeScale) + " had already passed when the server checked (" + String(x.skippedAt || "").slice(11, 19) + " UTC).");
+    }))]);
+  }
+  function timeMarksText(s) {
+    var v = (s.settings || {}).time_notices || {};
+    var marks = [v.first_minutes, v.second_minutes].filter(function (m) { return typeof m === "number" && m > 0; });
+    var scale = (s.timer || {}).timeScale;
+    return marks.length ? marks.join(" and ") + " minutes" + (UI.onClock(1, scale) ? " (" + marks.map(function (m) { return String(Math.round(m * scale * 100) / 100); }).join(" and ") + " on the clock at time scale " + scale + ")" : "") : "the marks set";
+  }
+
   function restoreEffect(entry) {
     if (!entry) return "";
     var timer = entry.timer || {};
@@ -4031,10 +5156,136 @@
     return adjudicate;
   }
 
+  // One side's record (or draft) for one turn, as the Live drafts card shows it: the heading, where the
+  // decision came from, the record, the computed alignment and the dissents. Used by Live drafts and by the
+  // Run view's folded earlier turns (Records).
+  function draftTurnNodes(s, side, tn) {
+    var sides = fshape.sides(s);
+    var out = [];
+    var sub = fshape.submission(s, side, tn);
+    var draft = sub ? (sub.record || sub) : fshape.draft(s, side, tn);
+    out.push(el("h3", null, "Turn " + tn + (sub && sub.record ? " — submitted" : " — draft")));
+    // WP3b: where the decision came from (decision_submitted.commit_source): the team, or the
+    // lock expiry under on_timeout.
+    if (sub && sub.record && sub.commit_source) out.push(el("p", { class: "commit-source" + (sub.commit_source === "team" ? " faint" : " notice"), "data-commit-source": sub.commit_source }, "Commit source: " + sub.commit_source + " (" + (COMMIT_SOURCES[sub.commit_source] || "") + ")"));
+    // Release review fixes (R-16): with the decision form's wording and the side's ladder, as the
+    // team's own review reads the record.
+    var si = sides[side] || {};
+    out.push(recordView({ content: { levers: s.levers || null, ladder: si.ladder || null, ladderBeside: si.ladderBeside || null, ladderNames: si.ladderNames || null } }, draft, { assessments: fshape.assessments(s, side, tn), statement: statementShown(sub, draft.statement), tone: toneShown(sub, draft) }));
+    // WP4b: the computed alignment (the console may show it; a team never sees it) and the dissents.
+    if (sub && sub.record) out.push(adjudicateUI().alignmentLine(!!(sides[side] && sides[side].hasAI), sub.dss_alignment || null, sub.dss_alignment_detail || null, true));
+    var dissents = (s.dissents && s.dissents[side] && s.dissents[side][String(tn)]) || [];
+    if (dissents.length) out.push(el("div", { class: "dissents", "data-side": side }, [el("p", { class: "small" }, dissents.length + " dissent" + (dissents.length === 1 ? "" : "s") + " recorded:"), UI.list(dissents.map(function (d) { return d.text; }))]));
+    return out;
+  }
+
+  // A stage move (POST advance), for the Stage card and the Run view's next action alike. `from` is the
+  // stage the caller was drawn for, so the server refuses the move (409 stage_changed) if another console
+  // has changed the stage since (audit section 9, item 7). opts: to, from, force, reason, status (the
+  // caller's status line), viewKey (its view, redrawn after a stage_changed refusal), anywayLabel and
+  // anywayYes (the override's wording; the Stage card's by default), openOverride (open the override's
+  // question at once, when the caller already said what is missing), done (after a move).
+  function stageAdvance(ctx, s, opts) {
+    var status = opts.status;
+    var to = opts.to;
+    var body = { to: to, from: opts.from };
+    if (opts.force) body.force = true;
+    if (opts.reason) body.reason = opts.reason;
+    api("POST", "/api/sessions/" + encodeURIComponent(s.id) + "/advance", body).then(function () { status.textContent = "Stage is now " + stageName(to) + "."; if (opts.done) opts.done(); pollNow(true); }, function (err) {
+      if (err.code === "stage_changed") {
+        status.textContent = "The stage was changed on another console. The page has been refreshed.";
+        if (opts.stageChanged) opts.stageChanged();
+        releaseView(ctx, opts.viewKey);
+        pollNow(true);
+        return;
+      }
+      status.textContent = "Could not change stage: " + err.message;
+      if (opts.force) return;
+      // The server refuses to leave a turn while a group's decision record or public statement
+      // is missing (unsubmitted), a condition-C output is unapproved (review_pending) or the
+      // simulated adversary's move is unapproved (adversary_pending); force: true overrides and
+      // is logged on stage_advanced. A move that has not been generated yet gets no override:
+      // generate it from the Adversary move section (on no record, once the turn is left).
+      if (err.code === "adversary_pending" && /has not been generated/.test(err.message || "")) {
+        // In a turn reopened after its report-back no statement can come (the server says so).
+        var noStatementComing = /no public statement can come/.test(err.message || "");
+        status.appendChild(el("span", null, " No override is offered here: use \"Generate the move now\" in the Adversary move section" + (opts.viewKey === "stage" ? " below" : " (The system)") + (noStatementComing ? ", then approve the move." : ", or wait for the group's statement, then approve the move.")));
+        return;
+      }
+      if (err.code === "unsubmitted" || err.code === "review_pending" || err.code === "adversary_pending") {
+        // All three refusals carry `missing` when a decision or statement is still missing, so
+        // the one override names everything it overrides.
+        var missing = err.body && err.body.missing;
+        var lead = opts.anywayQuestion || "Advance anyway?";
+        var question = err.code === "unsubmitted" ? missingQuestionText(s, missing, opts.from, lead)
+          : (missing && Object.keys(missing).length ? missingQuestionText(s, missing, opts.from, "Advance without that approval?") : "Advance without that approval? The override is recorded on the session.");
+        status.appendChild(el("span", null, " "));
+        var anyway = UI.confirmButton(opts.anywayLabel || "Advance anyway (recorded as an override)", question, function () { stageAdvance(ctx, s, Object.assign({}, opts, { force: true, openOverride: false })); }, { class: "btn-quiet", yesLabel: opts.anywayYes || null });
+        status.appendChild(anyway);
+        if (opts.openOverride) { var b = anyway.querySelector("button"); if (b) b.click(); }
+      }
+    });
+  }
+
+  // What is still missing, side by side, for the override prompt (the 409's `missing`).
+  function missingQuestionText(s, missing, from, lead) {
+    var lines = Object.keys(missing || {}).map(function (side) {
+      var what = (missing[side] || []).map(function (m) { return m === "decision" ? "no decision" : (m === "statement" ? "no public statement" : "no " + m); });
+      return fshape.sideName(s, side) + ": " + what.join(" and ");
+    });
+    var noDecisionT1 = from === "turn1" && Object.keys(missing || {}).some(function (side) { return (missing[side] || []).indexOf("decision") >= 0; });
+    return lead + " Still missing: " + (lines.length ? lines.join("; ") : "a submission") + ". The override is recorded on the session; what is missing stays missing in the data and nothing is fabricated." + (noDecisionT1 ? " For the branch, a side with no Turn 1 decision is read as holding every lever." : "");
+  }
+
+  // Console simplification: the Run view (lab/console-run.js), made once on first use.
+  var runView = null;
+  function runViewUI() {
+    if (!runView) runView = window.LabRunView({
+      el: el, UI: UI, api: api, fshape: fshape, store: store, renderIfChanged: renderIfChanged, releaseView: releaseView,
+      partStatus: partStatus, pollNow: pollNow, stageName: stageName, stageList: stageList, turnNumbers: turnNumbers,
+      isTurnStage: isTurnStage, turnOfStage: turnOfStage, stepLabel: stepLabel, timerLeftText: timerLeftText,
+      retentionBasis: retentionBasis, stageAdvance: stageAdvance, missingQuestionText: missingQuestionText,
+      draftTurnNodes: draftTurnNodes, countdown: countdown, onSecond: onSecond
+    });
+    return runView;
+  }
+
+  // Verification fixes (B9): a line about the last action (the strip's, the Timer card's, the Adjudication card's)
+  // goes when the stage changes, and a clock line as soon as the clock no longer is as it says. Verification
+  // fixes (F6): the Debrief reveal card's too ("… on the projector."), whose link stops working once the
+  // session closes.
+  var CLOCK_LINES = {
+    "Timer paused.": function (t) { return !!t.paused; },
+    "Timer resumed.": function (t) { return !!t.running && !t.paused; },
+    "Timer started.": function (t) { return !!t.running && !t.paused; },
+    "Timer stopped.": function (t) { return !t.running && !t.paused; }
+  };
+  function staleLines(ctx, s) {
+    var key = s.stage + "|" + s.status;
+    var t = s.timer || {};
+    var seen = ctx.linesSeen || (ctx.linesSeen = {});
+    ["strip", "timer", "adjudication", "reveal"].forEach(function (part) {
+      var line = ctx.statuses[part];
+      var text = line ? line.textContent : "";
+      if (!text) { seen[part] = null; return; }
+      // A line is read from the refresh after the one that first found it, against the stage it was found at:
+      // an action that itself moves the stage (Publish in a turn) keeps its own line.
+      var was = seen[part];
+      if (!was || was.text !== text) { seen[part] = { text: text, key: key }; return; }
+      var holds = CLOCK_LINES[text];
+      if (was.key !== key || (holds && !holds(t))) { line.textContent = ""; seen[part] = null; }
+    });
+  }
+
   function updateConsoleSession(ctx, s, ai, adj) {
     var id = s.id;
     var turn = fshape.turn(s);
-    setTopBar({ scenario: fshape.scenarioLabel(s), side: "Facilitator", turn: turn, stage: s.stage, timer: s.timer, now: s.now || serverClock.iso });
+    // Console polish (D4): the top bar's clock ("Turn ends in") only during a turn, as the status strip and
+    // the teams' screens show it; at a report-back, the survey and the debrief neither shows a clock.
+    var inTurnNow = isTurnStage(s.stage) && s.status !== "closed";
+    setTopBar({ scenario: fshape.scenarioLabel(s), side: "Facilitator", turn: turn, stage: s.stage, timer: inTurnNow ? s.timer : null, now: s.now || serverClock.iso });
+    consoleClock.set(s.timer || null, s.now || serverClock.iso);
+    staleLines(ctx, s);
     var sides = fshape.sides(s);
     var sideKeys = Object.keys(sides).length ? Object.keys(sides) : Object.keys(fshape.codes(s).sides);
     var settings = s.settings || {};
@@ -4047,6 +5298,7 @@
     // poll's returns and the debrief reveal (lab/control.js).
     controlUI().liveStrip(ctx, s);
     controlUI().devices(ctx, s);
+    controlUI().phones(ctx, s);
     controlUI().notices(ctx, s, groupSides);
     controlUI().polls(ctx, s);
     controlUI().reveal(ctx, s);
@@ -4054,7 +5306,7 @@
     // The header says which code and which content the session runs on: the commit of the server
     // that created it (and of the server answering now, when that differs), the hash of its own
     // copy of the scenario, and the model it calls.
-    renderIfChanged(ctx, "head", [s.label, s.condition, s.mode, s.stage, fshape.provider(s), fshape.model(s), s.status, s.server_commit, s.contentHash, settings.rehearsal, ctx.runningCommit, s.servedModels, s.providerNow, s.zdrConfirmed], function (node) {
+    renderIfChanged(ctx, "head", [s.label, s.condition, s.mode, s.stage, fshape.provider(s), fshape.model(s), s.status, s.server_commit, s.contentHash, settings.rehearsal, ctx.runningCommit, s.servedModels, s.providerNow, s.zdrConfirmed, s.retentionBasis, settings["ai.fallbacks"]], function (node) {
       var created = s.server_commit || null;
       var commitText = created ? "server commit " + created : "server commit not recorded (session created before 14 December 2026)";
       if (ctx.runningCommit && created && ctx.runningCommit !== created) commitText += " (the server now runs " + ctx.runningCommit + ")";
@@ -4068,16 +5320,24 @@
           el("span", { class: "badge is-amber" }, "Condition " + (s.condition || "?")),
           el("span", { class: "badge" }, (s.mode || "duel") + " mode"),
           el("span", { class: "badge" }, "Stage: " + stageName(s.stage)),
-          provider === "mock" ? el("span", { class: "badge is-red" }, "MOCK PROVIDER") : null,
+          fshape.mockBadge(s) ? el("span", { class: "badge is-red", "data-mock": "head" }, fshape.mockBadge(s)) : null,
           settings.rehearsal ? el("span", { class: "badge is-red" }, "Rehearsal") : null,
           s.status === "closed" ? el("span", { class: "badge is-red" }, "Closed") : null
         ]),
         el("p", { class: "faint mono", id: "sessionIdentity" }, "Session " + s.id + (s.seed ? " · seed " + s.seed : "") + " · " + commitText + " · " + hashText),
         provider ? el("p", { class: "faint mono", id: "sessionModel" }, modelLine(s, provider)) : null,
         // Condition C and lab mode send participants' text to the model provider (not a model on
-        // the lab's own equipment): until the owner has set ZDR_CONFIRMED=1, say so in red.
-        (s.condition === "C" || s.mode === "lab") && s.zdrConfirmed !== true && provider !== "local"
-          ? el("div", { class: "notice is-error", id: "zdrWarning", role: "alert" }, el("strong", null, "Zero data retention is not confirmed. Do not run this session with participants."))
+        // the lab's own equipment): say so in red while the server holds no recorded basis for it
+        // (rules and system, 16 December 2026: zero data retention confirmed in writing, or the
+        // provider's standard terms under the ethics approval; belfer-lab-setup retention).
+        (s.condition === "C" || s.mode === "lab") && retentionBasis(s) === "none" && provider !== "local"
+          ? el("div", { class: "notice is-error", id: "retentionWarning", role: "alert" }, el("strong", null, "No basis is recorded for sending participants' text to the model provider (zero data retention, or the provider's standard terms under the ethics approval). Do not run this session with participants."))
+          : null,
+        // One model for every answer (A6): say so while the refusal fallback is switched on for an open session.
+        s.status !== "closed" && settings["ai.fallbacks"] === "default" && provider !== "local"
+          ? (s.providerNow && s.providerNow.fallbacks === "default"
+            ? el("div", { class: "notice is-error", id: "fallbackWarning", role: "alert", "data-active": "true" }, el("strong", null, "The refusal fallback is on for this session: another model may answer a call the configured model declines, so the session is not answered by one model throughout. Switch it off under Settings unless this session is an experiment that needs it."))
+            : el("div", { class: "notice", id: "fallbackWarning", role: "status", "data-active": "false" }, "The refusal fallback is switched on for this session (Settings), but it is not in use: this server does not allow it, or calls no hosted model. Switch it off under Settings to keep the record plain."))
           : null
       ]);
     });
@@ -4140,7 +5400,7 @@
     }
     var turnStates = isTurnStage(s.stage) && turn ? sideKeys.map(function (side) { return fshape.sideName(s, side) + ", Turn " + turn + ": " + sideTurnState(side, turn); }) : [];
 
-    renderIfChanged(ctx, "stage", [s.stage, s.status, s.ready, fshape.counts(s), s.aiReview, s.adversaryReview, fshape.branch(s).confirmed, turnStates, s.consentStatus, STAGES], function (node) {
+    renderIfChanged(ctx, "stage", [s.stage, s.status, s.ready, fshape.counts(s), s.aiReview, s.adversaryReview, fshape.branch(s).confirmed, turnStates, s.consentStatus, STAGES, s.playReopen || null, !!settings.rehearsal], function (node) {
       var index = STAGES.indexOf(s.stage);
       var next = index >= 0 && index < STAGES.length - 1 ? STAGES[index + 1] : null;
       var prev = index > 0 ? STAGES[index - 1] : null;
@@ -4148,51 +5408,13 @@
       // The stage this card was drawn for: sent as `from`, so the server refuses the move (409
       // stage_changed) if another console has changed the stage since (audit section 9, item 7).
       var drawnStage = s.stage;
-      function go(to, force, reason) {
-        var body = { to: to, from: drawnStage };
-        if (force) body.force = true;
-        if (reason) body.reason = reason;
-        api("POST", "/api/sessions/" + encodeURIComponent(id) + "/advance", body).then(function () { status.textContent = "Stage is now " + stageName(to) + "."; pollNow(true); }, function (err) {
-          if (err.code === "stage_changed") {
-            status.textContent = "The stage was changed on another console. The page has been refreshed.";
-            releaseView(ctx, "stage");
-            pollNow(true);
-            return;
-          }
-          status.textContent = "Could not change stage: " + err.message;
-          if (force) return;
-          // The server refuses to leave a turn while a group's decision record or public statement
-          // is missing (unsubmitted), a condition-C output is unapproved (review_pending) or the
-          // simulated adversary's move is unapproved (adversary_pending); force: true overrides and
-          // is logged on stage_advanced. A move that has not been generated yet gets no override:
-          // generate it from the Adversary move section (on no record, once the turn is left).
-          if (err.code === "adversary_pending" && /has not been generated/.test(err.message || "")) {
-            // In a turn reopened after its report-back no statement can come (the server says so).
-            var noStatementComing = /no public statement can come/.test(err.message || "");
-            status.appendChild(el("span", null, " No override is offered here: use \"Generate the move now\" in the Adversary move section below" + (noStatementComing ? ", then approve the move." : ", or wait for the group's statement, then approve the move.")));
-            return;
-          }
-          if (err.code === "unsubmitted" || err.code === "review_pending" || err.code === "adversary_pending") {
-            // All three refusals carry `missing` when a decision or statement is still missing, so
-            // the one override names everything it overrides.
-            var missing = err.body && err.body.missing;
-            var question = err.code === "unsubmitted" ? missingQuestion(missing, drawnStage, "Advance anyway?")
-              : (missing && Object.keys(missing).length ? missingQuestion(missing, drawnStage, "Advance without that approval?") : "Advance without that approval? The override is recorded on the session.");
-            status.appendChild(el("span", null, " "));
-            status.appendChild(UI.confirmButton("Advance anyway (recorded as an override)", question, function () { go(to, true); }, { class: "btn-quiet" }));
-          }
-        });
-      }
-      // What is still missing, side by side, for the override prompt (the 409's `missing`).
-      function missingQuestion(missing, from, lead) {
-        var lines = Object.keys(missing || {}).map(function (side) {
-          var what = (missing[side] || []).map(function (m) { return m === "decision" ? "no decision" : (m === "statement" ? "no public statement" : "no " + m); });
-          return fshape.sideName(s, side) + ": " + what.join(" and ");
-        });
-        var noDecisionT1 = from === "turn1" && Object.keys(missing || {}).some(function (side) { return (missing[side] || []).indexOf("decision") >= 0; });
-        return lead + " Still missing: " + (lines.length ? lines.join("; ") : "a submission") + ". The override is recorded on the session; what is missing stays missing in the data and nothing is fabricated." + (noDecisionT1 ? " For the branch, a side with no Turn 1 decision is read as holding every lever." : "");
-      }
-      var advance = next && next !== "closed" ? UI.confirmButton("Advance to " + stageName(next), "Advance the session to " + stageName(next) + "?", function () { go(next); }, { class: "btn-primary" }) : null;
+      function go(to, force, reason) { stageAdvance(ctx, s, { to: to, from: drawnStage, force: force, reason: reason, status: status, viewKey: "stage" }); }
+      // Rules and system (16 December 2026): in a session that is not a rehearsal, advancing to the survey
+      // ends play for both teams, and Control is asked to confirm exactly that.
+      var endsPlay = next === "survey" && !settings.rehearsal;
+      var advance = next && next !== "closed" ? UI.confirmButton("Advance to " + stageName(next), endsPlay
+        ? "Advance to the survey? This ends play for both teams: no turn can be played or changed after it. You can still come back, with a reason, until the first survey answer is in or the debrief is opened; after that play cannot be reopened in this session."
+        : "Advance the session to " + stageName(next) + "?", function () { go(next); }, { class: "btn-primary", yesLabel: endsPlay ? "End play for both teams" : null }) : null;
       // Back from a report-back reopens a turn whose report-back both teams have seen: the prompt
       // says so and takes an optional reason, logged on stage_advanced.
       var reopened = /^statements(\d)$/.exec(s.stage || "");
@@ -4202,7 +5424,24 @@
       // team has opened its Turn 2 assessment).
       var nextOpened = reopened && s.turnReleasedAt && s.turnReleasedAt[String(Number(reopened[1]) + 1)];
       var intoOpened = /^turn(\d)$/.exec(s.stage || "") && /^statements\d$/.test(prev || "");
-      var back = !prev ? null : nextOpened
+      // Rules and system (16 December 2026): at the survey, Back reopens play. The server says whether
+      // that is still possible (playReopen): while it is, Back takes a reason and is sent as a forced move
+      // (logged); once a survey answer is in or the debrief has been opened (a session that is not a
+      // rehearsal), the console says why instead of offering the button.
+      var reopen = s.playReopen || null;
+      var atSurvey = s.stage === "survey";
+      var back = !prev ? null : atSurvey && reopen && !reopen.allowed
+        ? el("p", { class: "muted small", id: "backRefused" }, "Back is not offered. " + (reopen.message || "Play cannot be reopened in this session."))
+        : atSurvey
+        ? UI.confirmButton("Back to " + stageName(prev), "Play has ended and the survey is open. Going back to " + stageName(prev) + " reopens play for both teams" + (reopen && reopen.rule === "before_answers" ? ": possible only because no survey answer is in and the debrief has not been opened" : "") + ". Give the reason; it is logged with the move.", function () {
+          var why = backReason ? backReason.value.trim() : "";
+          if (!why) { status.textContent = "Not moved: going back into play from the survey needs a reason."; return; }
+          go(prev, true, why);
+        }, {
+          class: "btn-quiet",
+          extra: function () { backReason = el("input", { type: "text", id: "backReason", maxlength: "300" }); return UI.field("Reason (required, logged with the move)", backReason); }
+        })
+        : nextOpened
         ? el("p", { class: "muted small", id: "backRefused" }, "Turn " + reopened[1] + " cannot be reopened: Turn " + (Number(reopened[1]) + 1) + " has already opened. Correct the record in the next report-back's narrative.")
         : intoOpened
         ? UI.confirmButton("Back to " + stageName(prev), "Go back one stage to " + stageName(prev) + "? " + stageName(s.stage) + " has already opened, so the turn before it cannot be reopened from there and its report-back cannot be published again; only the Turn 2 branch can still change, while no team has opened its Turn 2 assessment.", function () { go(prev); }, { class: "btn-quiet" })
@@ -4219,13 +5458,14 @@
         return el("li", { class: i < index ? "is-done" : (i === index ? "is-current" : ""), "aria-current": i === index ? "step" : null }, stageName(st));
       }));
       UI.append(node, [
-        s.consentStatus && !s.consentStatus.present ? el("div", { class: "notice is-error" }, "No consent text is configured on the lab server (its content/consent.json file, or CONSENT_TEXT in its environment). Participants cannot record consent until it is supplied.") : el("span"),
+        s.consentStatus && !s.consentStatus.present ? (s.consentStatus.standIn ? el("div", { class: "notice", id: "consentStandInNote" }, "No consent wording is installed on the lab server: in this rehearsal the phones show the rehearsal stand-in in its place, and nothing entered on them is research data.") : el("div", { class: "notice is-error" }, "No consent text is configured on the lab server (its content/consent.json file, or CONSENT_TEXT in its environment). Participants cannot record consent until it is supplied.")) : el("span"),
         el("p", null, ["Current stage: ", el("strong", null, stageName(s.stage)), " · ", turnsOf.length + " turns"]),
         stageListNode,
         el("ul", { class: "bullets" }, ready),
         turnStates.length ? el("ul", { class: "bullets turn-states" }, turnStates.map(function (t) { return el("li", null, t); })) : null,
         el("p", { class: "muted" }, "Baseline answers received: " + counts.baseline + " · consent: " + counts.consented),
         (s.stage === "statements1" && !(fshape.branch(s).confirmed)) ? el("p", { class: "notice" }, "Confirm the branch below before advancing to Turn 2.") : null,
+        s.stage === "debrief" && reopen && !reopen.allowed ? el("p", { class: "muted small", id: "playEnded" }, "From the debrief, Back leads to the survey only. " + (reopen.message || "")) : null,
         el("div", { class: "actions" }, [back, advance]),
         status
       ]);
@@ -4273,10 +5513,27 @@
     var tSides = t.sides || {};
     var undo = Array.isArray(s.timerUndo) ? s.timerUndo : [];
     var lastUndo = undo.length ? undo[undo.length - 1] : null;
-    renderIfChanged(ctx, "timer", [t.turnMinutes, t.expiry, !!t.running, !!t.paused, t.turn, t.startedAt, t.endsAt, !!(t.expired || t.expiredAt), s.stage, groupSides.map(function (k) { var v = tSides[k] || {}; return [v.extraSeconds, v.endsAt, !!v.expired]; }), lastUndo && [lastUndo.action, lastUndo.at], undo.length, s.status], function (node) {
-      var minutes = el("input", { type: "number", id: "timerMinutes", min: "1", max: "180", value: String(t.turnMinutes || 15) });
-      var extend = el("input", { type: "number", id: "timerExtend", min: "1", max: "60", value: "5" });
+    renderIfChanged(ctx, "timer", [t.turnMinutes, t.timeScale || 1, t.expiry, !!t.running, !!t.paused, t.turn, t.startedAt, t.endsAt, !!(t.expired || t.expiredAt), s.stage, groupSides.map(function (k) { var v = tSides[k] || {}; return [v.extraSeconds, v.endsAt, !!v.expired]; }), lastUndo && [lastUndo.action, lastUndo.at], undo.length, s.status, s.timeNotices || null], function (node) {
+      // Review fixes (16 December 2026, F5): what Control typed in the three fields survives the redraw
+      // that follows a clock action (released views redraw whatever they hold), until the action that
+      // uses it succeeds. Before, an amount typed just after Start was put back to 5 by that redraw.
+      var typed = ctx.timerTyped || (ctx.timerTyped = {});
+      var minutes = el("input", { type: "number", id: "timerMinutes", min: "1", max: "180", value: typed.minutes != null ? typed.minutes : String(t.turnMinutes || 15) });
+      var extend = el("input", { type: "number", id: "timerExtend", min: "1", max: "60", value: typed.extend != null ? typed.extend : "5" });
       var extendSide = el("select", { id: "timerExtendSide" }, [el("option", { value: "" }, "Both sides")].concat(groupSides.map(function (k) { return el("option", { value: k }, fshape.sideName(s, k) + " only"); })));
+      if (typed.side != null && groupSides.indexOf(typed.side) >= 0) extendSide.value = typed.side;
+      // Small items (S3): in a rehearsal with a time scale, what the typed minutes are on the clock.
+      var minutesClock = el("p", { class: "muted small", id: "timerMinutesClock" });
+      var extendClock = el("p", { class: "muted small", id: "timerExtendClock" });
+      function clockLines() {
+        minutesClock.textContent = UI.onClock(1, t.timeScale) && Number(minutes.value) > 0 ? UI.minutesText(Number(minutes.value), t.timeScale) + "." : "";
+        extendClock.textContent = UI.onClock(1, t.timeScale) && Number(extend.value) > 0 ? UI.minutesText(Number(extend.value), t.timeScale) + "." : "";
+        minutesClock.hidden = !minutesClock.textContent; extendClock.hidden = !extendClock.textContent;
+      }
+      clockLines();
+      minutes.addEventListener("input", function () { typed.minutes = minutes.value; clockLines(); });
+      extend.addEventListener("input", function () { typed.extend = extend.value; clockLines(); });
+      extendSide.addEventListener("change", function () { typed.side = extendSide.value; });
       var status = partStatus(ctx, "timer");
       var DONE = { start: "Timer started.", stop: "Timer stopped.", extend: "Timer extended.", pause: "Timer paused.", resume: "Timer resumed." };
       function act(action, mins, side) {
@@ -4286,7 +5543,11 @@
         // WP3 review fixes: restore names the change it undoes (409 clock_changed if another console changed the clock since).
         if (action === "restore" && lastUndo) body.undoneAt = lastUndo.at;
         api("POST", "/api/sessions/" + encodeURIComponent(id) + "/timer", body).then(function () {
+          if (action === "start") delete typed.minutes;
+          if (action === "extend") { delete typed.extend; delete typed.side; }
           status.textContent = action === "restore" ? "Clock restored: the last change (" + (lastUndo ? lastUndo.action : "") + ") is undone, logged as a correction." : (action === "extend" && side ? "Timer extended for " + fshape.sideName(s, side) + "." : DONE[action]);
+          // Small items (S3): in a rehearsal with a time scale, how much the clock was given or set to.
+          if ((action === "extend" || action === "start") && mins !== undefined && UI.onClock(1, t.timeScale)) status.textContent = status.textContent.replace(/\.$/, "") + ": " + UI.minutesText(mins, t.timeScale) + ".";
           releaseView(ctx, "timer"); pollNow(true);
         }, function (err) { status.textContent = "Timer: " + err.message; });
       }
@@ -4296,7 +5557,9 @@
       var start;
       if (t.running || t.paused) {
         var extraNames = groupSides.filter(function (k) { return (tSides[k] || {}).extraSeconds; }).map(function (k) { return fshape.sideName(s, k) + " (extra time " + UI.mmss(tSides[k].extraSeconds) + ")"; });
-        start = UI.confirmButton("Start", "Restart the turn clock? It begins a fresh countdown of the turn length for both sides, replacing the time left now" + (extraNames.length ? " and clearing the extra time given to " + extraNames.join(" and ") : "") + ". Restore the last change undoes it.", function () { act("start", Number(minutes.value) || 15); }, { class: "btn-primary", yesLabel: "Restart the clock" });
+        // Console polish (D10): while a countdown runs, Start is "Restart the clock", quiet and last in the
+        // row, so it is never the most prominent button when Control is looking for more time.
+        start = UI.confirmButton("Restart the clock", "Restart the turn clock? It begins a fresh countdown of the turn length for both sides, replacing the time left now" + (extraNames.length ? " and clearing the extra time given to " + extraNames.join(" and ") : "") + ". To add time, use Extend instead. Restore the last change undoes it.", function () { act("start", Number(minutes.value) || 15); }, { class: "btn-quiet", yesLabel: "Yes, restart" });
       } else {
         start = el("button", { type: "button", class: "btn btn-primary" }, "Start"); start.addEventListener("click", function () { act("start", Number(minutes.value) || 15); });
       }
@@ -4326,9 +5589,10 @@
         el("p", null, "State: " + (t.paused ? "paused" : (t.running ? "running" : (t.expired ? "expired" : "stopped"))) + " · expiry rule: " + (t.expiry || "flag") + (settings.on_timeout && t.expiry === "lock" ? " · at the lock: " + settingValueText("on_timeout", settings.on_timeout) : "") + (t.endsAt ? " · ends " + t.endsAt.replace("T", " ").slice(0, 19) + " UTC" : "")),
         el("p", null, ["Remaining: ", ctx.timerLeft]),
         groupSides.length > 1 || groupSides.some(function (k) { return (tSides[k] || {}).extraSeconds; }) ? el("ul", { class: "bullets side-clocks" }, sideRows) : null,
-        el("div", { class: "grid-2" }, [UI.field("Turn length (minutes)", minutes), el("div", { class: "grid-2" }, [UI.field("Extend by (minutes)", extend), UI.field("Extend for", extendSide)])]),
-        el("div", { class: "actions" }, [start, pause, stop, ext, restore]),
+        el("div", { class: "grid-2" }, [UI.field("Turn length (minutes)", minutes, { after: minutesClock }), el("div", { class: "grid-2" }, [UI.field("Extend by (minutes)", extend, { after: extendClock }), UI.field("Extend for", extendSide)])]),
+        el("div", { class: "actions" }, t.running || t.paused ? [pause, ext, stop, restore, start] : [start, pause, stop, ext, restore]),
         inTurn ? null : el("p", { class: "muted small" }, "The clock runs during a turn. When a turn opens for the first time it starts by itself (setting timer_autostart)."),
+        timeNoticesNode(s),
         status
       ]);
     });
@@ -4338,22 +5602,7 @@
       sideKeys.forEach(function (side) {
         var card = el("div", { class: "card" }, [el("h3", null, fshape.sideName(s, side) + (sides[side] && sides[side].kind === "simulated" ? " (simulated)" : ""))]);
         var turns = turn ? [turn] : turnsOf;
-        turns.forEach(function (tn) {
-          var sub = fshape.submission(s, side, tn);
-          var draft = sub ? (sub.record || sub) : fshape.draft(s, side, tn);
-          card.appendChild(el("h3", null, "Turn " + tn + (sub && sub.record ? " — submitted" : " — draft")));
-          // WP3b: where the decision came from (decision_submitted.commit_source): the team, or the
-          // lock expiry under on_timeout.
-          if (sub && sub.record && sub.commit_source) card.appendChild(el("p", { class: "commit-source" + (sub.commit_source === "team" ? " faint" : " notice"), "data-commit-source": sub.commit_source }, "Commit source: " + sub.commit_source + " (" + (COMMIT_SOURCES[sub.commit_source] || "") + ")"));
-          // Release review fixes (R-16): with the decision form's wording and the side's ladder, as the
-          // team's own review reads the record.
-          var si = sides[side] || {};
-          card.appendChild(recordView({ content: { levers: s.levers || null, ladder: si.ladder || null, ladderBeside: si.ladderBeside || null, ladderNames: si.ladderNames || null } }, draft, { assessments: fshape.assessments(s, side, tn), statement: statementShown(sub, draft.statement) }));
-          // WP4b: the computed alignment (the console may show it; a team never sees it) and the dissents.
-          if (sub && sub.record) card.appendChild(adjudicateUI().alignmentLine(!!(sides[side] && sides[side].hasAI), sub.dss_alignment || null, sub.dss_alignment_detail || null, true));
-          var dissents = (s.dissents && s.dissents[side] && s.dissents[side][String(tn)]) || [];
-          if (dissents.length) card.appendChild(el("div", { class: "dissents", "data-side": side }, [el("p", { class: "small" }, dissents.length + " dissent" + (dissents.length === 1 ? "" : "s") + " recorded:"), UI.list(dissents.map(function (d) { return d.text; }))]));
-        });
+        turns.forEach(function (tn) { draftTurnNodes(s, side, tn).forEach(function (n) { card.appendChild(n); }); });
         node.appendChild(card);
       });
     });
@@ -4470,8 +5719,16 @@
             if (typeof sh.clamped === "number") notes.push("the moves' " + (sum > 0 ? "+" : "") + sum + " limited to " + (applied > 0 ? "+" : "") + applied);
             if (typeof sh.from === "number" && typeof sh.to === "number" && sh.from + applied !== sh.to) notes.push("held at " + sh.to + "% by the " + (sh.from + applied > sh.to ? "cap" : "floor"));
           }
-          block.appendChild(el("div", { class: "shift-side", "data-side": side }, [
-            el("p", null, [el("strong", null, fshape.sideName(s, side)), ": confidence " + startAt + "% → " + sh.to + "% (" + movedText + ")" + (notes.length ? " · " + notes.join(" · ") : "") + (sh.cell ? " · cell " + sh.cell : "") + (sh.source === "loop" && sh.released === false ? " · the Turn " + sh.fromTurn + " report-back was not released, so no move of the other side counted" : "")]),
+          // Rules and system (16 December 2026, A8 and A3): the card names the quantity the shift is on
+          // (the leading pathway's probability where the scenario's loop moves it; the panel then keeps
+          // the confidence the team was last served) and says "unchanged" where the figure did not move.
+          var lead = sh.target === "leading_pathway";
+          // Review fixes (16 December 2026): named by its pathway once another pathway reads higher.
+          var what = lead ? (sh.overtaken ? "probability of the pathway the figure follows" + (sh.label ? " (“" + sh.label + "”; no longer the highest reading)" : " (no longer the highest reading)") : "leading pathway’s probability" + (sh.label ? " (“" + sh.label + "”)" : "")) : "confidence";
+          var unchanged = typeof sh.to === "number" && sh.to === startAt;
+          if (lead && typeof sh.confidence === "number") notes.push("the panel’s confidence stays " + sh.confidence + "%, as last served");
+          block.appendChild(el("div", { class: "shift-side", "data-side": side, "data-target": sh.target || "confidence", "data-unchanged": unchanged ? "1" : "0" }, [
+            el("p", null, [el("strong", null, fshape.sideName(s, side)), ": " + what + (unchanged ? " unchanged at " + sh.to + "%" : " " + startAt + "% → " + sh.to + "% (" + movedText + ")") + (notes.length ? " · " + notes.join(" · ") : "") + (sh.cell ? " · cell " + sh.cell : "") + (sh.source === "loop" && sh.released === false ? " · the Turn " + sh.fromTurn + " report-back was not released, so no move of the other side counted" : "")]),
             inputs.length ? el("p", { class: "muted small shift-inputs" }, "Inputs: " + inputs.join("; ")) : null,
             line ? el("p", { class: "small shift-line" }, ["The team reads: \u201c", line, "\u201d"]) : null
           ]));
@@ -4542,8 +5799,9 @@
             pollNow(true);
           });
         }, { class: on ? "btn-primary" : "btn-danger", disabled: s.status === "closed" });
+        // Verification fixes (B4): what happens now: the provider the server runs answers the session's calls.
         node.appendChild(el("div", { class: "live-side", "data-side": side }, [
-          el("p", null, [el("strong", null, name), ": ", on ? el("span", { class: "badge is-amber" }, "Scripted only") : el("span", { class: "badge is-green" }, "Live model")]),
+          el("p", null, [el("strong", null, name), ": ", on ? el("span", { class: "badge is-amber" }, "Scripted only") : ((now.name || fshape.provider(s)) === "mock" ? el("span", { class: "badge is-red", "data-live": "mock" }, "Mock provider: no model is called") : el("span", { class: "badge is-green", "data-live": "model" }, "Live model"))]),
           el("div", { class: "actions" }, [button])
         ]));
       });
@@ -4622,11 +5880,19 @@
       if (!any) node.appendChild(el("p", { class: "muted" }, "No assistant conversations yet."));
     });
 
+    // Verification fixes (B8): each side's counts in words, not as the server's raw object.
+    function sideCountsText(v) {
+      v = v || {};
+      var n = function (k) { return typeof v[k] === "number" ? String(v[k]) : "—"; };
+      return "consented " + n("consented") + " · opening questions " + n("baseline") + " · survey " + n("survey");
+    }
     renderIfChanged(ctx, "survey", [fshape.counts(s)], function (node) {
       var c = fshape.counts(s);
       var dl = el("dl", { class: "pairs" });
-      ["consented", "baseline", "survey"].forEach(function (k) { UI.append(dl, [el("dt", null, k), el("dd", null, c[k] !== undefined ? String(c[k]) : "—")]); });
-      if (c.bySide) Object.keys(c.bySide).forEach(function (side) { UI.append(dl, [el("dt", null, fshape.sideName(s, side)), el("dd", null, JSON.stringify(c.bySide[side]))]); });
+      // Verification fixes (F8): the totals in the side lines' words ("opening questions", not "baseline").
+      var TOTAL_WORDS = { consented: "consented", baseline: "opening questions", survey: "survey" };
+      ["consented", "baseline", "survey"].forEach(function (k) { UI.append(dl, [el("dt", { "data-total": k }, TOTAL_WORDS[k]), el("dd", null, c[k] !== undefined ? String(c[k]) : "—")]); });
+      if (c.bySide) Object.keys(c.bySide).forEach(function (side) { UI.append(dl, [el("dt", null, fshape.sideName(s, side)), el("dd", { "data-side": side }, sideCountsText(c.bySide[side]))]); });
       node.appendChild(dl);
     });
 
@@ -4634,7 +5900,8 @@
     // control, and a change is saved behind an inline confirmation (POST settings, logged as
     // session_updated). settingsInfo is the server's table: key, type, values or range, rule and
     // whether it may change now.
-    renderIfChanged(ctx, "settings", [settings, s.settingsInfo, s.status], function (node) {
+    var groupSettings = !!(ctx.run && ctx.run.view === "run");
+    renderIfChanged(ctx, "settings", [settings, s.settingsInfo, s.status, s.stepOverruns, groupSettings], function (node) {
       var info = Array.isArray(s.settingsInfo) && s.settingsInfo.length ? s.settingsInfo : Object.keys(settings).map(function (key) { return { key: key, change: "never", changeable: false }; });
       var status = partStatus(ctx, "settings");
       var controls = {};
@@ -4643,6 +5910,8 @@
         var value = settings[key];
         var rule = SETTING_CHANGE[row.change] || row.change || "";
         if (!row.changeable && row.change === "before_turn1") rule = "could change only before Turn 1 opened";
+        // Records and exports (B01): a value only a rehearsal may hold is not offered to a research session.
+        else if (Array.isArray(row.rehearsalOnly) && !settings.rehearsal && s.status !== "closed" && !row.changeable) rule = "fixed outside a rehearsal: a research session is answered by one model";
         else if (s.status === "closed" && row.change === "always") rule = "the session is closed";
         else if (Array.isArray(row.duringPlay)) {
           // A setting that may widen only outside play (observer_scope: Both sides only before
@@ -4671,8 +5940,58 @@
         var shown = el("p", { class: "setting-value" }, [el("strong", null, settingValueText(key, value)), el("span", { class: "faint" }, " · " + rule)]);
         if (!control) return el("div", { class: "field setting-row" }, [el("div", { class: "label" }, settingLabel(key)), shown]);
         if (row.type === "boolean") return el("div", { class: "field setting-row" }, [el("label", { class: "choice", for: control.id }, [control, el("span", null, settingLabel(key))]), shown]);
-        return el("div", { class: "setting-row" }, [UI.field(settingLabel(key), control), shown]);
+        var warning = settingWarning(key, control);
+        return el("div", { class: "setting-row" }, [UI.field(settingLabel(key), control, warning ? { after: warning } : undefined), shown]);
       });
+      // Review SR-6 (small items S3): in a session with a time scale, a timing setting typed in the session's
+      // minutes says under it what each value is on the clock, following what is typed. At time scale 1 no
+      // line is added. Review R2-6: the scale is the one typed in this card's time scale field while it is
+      // there and valid (the saved one otherwise), and the lines follow it as it is typed.
+      var savedScale = Number(settings.time_scale) || 1;
+      var scaleControl = controls.time_scale && controls.time_scale.control ? controls.time_scale.control : null;
+      var scaleNow = function () {
+        if (scaleControl) {
+          var typed = Number(scaleControl.value);
+          if (String(scaleControl.value).trim() !== "" && isFinite(typed) && typed > 0) return typed;
+        }
+        return savedScale;
+      };
+      var clockUpdates = [];
+      if (savedScale !== 1 || scaleControl) info.forEach(function (row, i) {
+        if (["turn_minutes_by_turn", "step_minutes", "steps_by_turn", "timeout_extend_minutes"].indexOf(row.key) < 0 || !rows[i]) return;
+        var line = el("p", { class: "faint small setting-clock", id: "settingClock-" + row.key });
+        var update = function () {
+          var clockScale = scaleNow();
+          var inputs = rows[i].querySelectorAll('input[type="number"]');
+          var parts = [];
+          if (clockScale === 1) { /* no line at time scale 1 */ }
+          else if (inputs.length) Array.prototype.forEach.call(inputs, function (input) {
+            var n = Number(input.value);
+            if (input.value.trim() === "" || !isFinite(n) || n <= 0) return;
+            if (row.type !== "map") { parts.push(UI.minutesText(n, clockScale)); return; }
+            var label = rows[i].querySelector('label[for="' + input.id + '"]');
+            var set = input.closest("fieldset");
+            var outer = set && set.parentNode && set.parentNode.closest ? set.parentNode.closest("fieldset") : null;
+            var legend = outer && set.querySelector("legend") ? set.querySelector("legend").textContent + ", " : "";
+            parts.push(legend + (label ? label.textContent : "") + ": " + UI.minutesText(n, clockScale));
+          });
+          else {
+            var flat = function (v, prefix) {
+              if (typeof v === "number") parts.push((prefix ? prefix + ": " : "") + UI.minutesText(v, clockScale));
+              else if (v && typeof v === "object") Object.keys(v).forEach(function (k) { flat(v[k], (prefix ? prefix + ", " : "") + mapKeyLabel(row.key, k)); });
+            };
+            flat(settings[row.key], "");
+          }
+          line.textContent = parts.length ? parts.join("; ") + "." : "";
+          // The line is in the card only while it says something (at time scale 1, none).
+          if (parts.length && line.parentNode !== rows[i]) rows[i].appendChild(line);
+          else if (!parts.length && line.parentNode) line.parentNode.removeChild(line);
+        };
+        rows[i].addEventListener("input", update);
+        update();
+        clockUpdates.push(update);
+      });
+      if (scaleControl && clockUpdates.length) scaleControl.addEventListener("input", function () { clockUpdates.forEach(function (f) { f(); }); });
       function changes() {
         var out = {};
         Object.keys(controls).forEach(function (key) {
@@ -4712,8 +6031,12 @@
           return c.observer_scope === "both" ? el("p", { class: "notice", id: "settingsWarning" }, "Observers will then see both sides: an observer sitting with one team also sees the other side's drafts, brief and event history. Choose this only when no observer sits with a team, or for the debrief.") : null;
         }
       }) : null;
+      // Review fixes (16 December 2026): a turn whose step times add up to more than its own length.
+      var overruns = Array.isArray(s.stepOverruns) ? s.stepOverruns : [];
       UI.append(node, [
-        el("div", { class: "screen settings-list" }, rows),
+        overruns.length ? el("p", { class: "notice", id: "stepOverrunWarning" }, overruns.map(function (o) { return "Turn " + o.turn + " lasts " + o.turnMinutes + " minutes, but its step times add up to " + o.stepMinutes + "."; }).join(" ") + " The step guidance will promise more time than the clock gives. Shorten that turn's step times (A turn's own step times) or lengthen the turn.") : null,
+        // Console simplification: in the Run view the same rows, grouped under plain headings.
+        groupSettings ? settingGroupsNode(info, rows) : el("div", { class: "screen settings-list" }, rows),
         save ? el("div", { class: "actions" }, [save]) : el("p", { class: "muted" }, s.status === "closed" ? "The session is closed: its settings can no longer change." : "No setting can change at this stage."),
         status
       ]);
@@ -4729,7 +6052,7 @@
         download("/api/sessions/" + encodeURIComponent(id) + "/export/all", id + "-all.zip").then(function () { status.textContent = "Download all: the zip downloaded."; }, function (err) { status.textContent = "Export failed: " + err.message; });
       });
       node.appendChild(el("div", { class: "actions" }, [all]));
-      var kinds = [["json", "Session JSON", "json"], ["events", "Events CSV", "csv"], ["turns", "Turn summary CSV", "csv"], ["summary", "Session summary CSV", "csv"], ["polls", "Confidence poll CSV", "csv"], ["survey", "Survey CSV", "csv"], ["ai", "AI outputs CSV", "csv"], ["report", "Post-scenario report (Markdown)", "md"], ["channels", "Channels CSV", "csv"], ["notes", "Observer notes CSV", "csv"], ["codebook", "Codebook JSON", "json"]];
+      var kinds = [["json", "Session JSON", "json"], ["events", "Events CSV", "csv"], ["turns", "Turn summary CSV", "csv"], ["summary", "Session summary CSV", "csv"], ["polls", "Confidence poll CSV", "csv"], ["survey", "Survey CSV", "csv"], ["ai", "AI outputs CSV", "csv"], ["report", "Post-scenario report (Markdown)", "md"], ["channels", "Channels CSV", "csv"], ["notes", "Observer notes CSV", "csv"], ["questions", "Questions to the system CSV", "csv"], ["dyads", "Crisis by turn CSV (dyads)", "csv"], ["design", "Design record JSON", "json"], ["system", "System record JSON (what each system was)", "json"], ["codebook", "Codebook JSON", "json"]];
       node.appendChild(el("div", { class: "actions" }, kinds.map(function (k) {
         var b = el("button", { type: "button", class: "btn btn-small" }, k[1]);
         b.addEventListener("click", function () {
@@ -4768,8 +6091,40 @@
         el("h3", null, "Delete session"),
         el("p", null, "Deleting removes this session from the server: its records, its event log, its own copy of the scenario and the sign-ins made with its codes. The server keeps only the session's id and the time of deletion. Exports already downloaded are copies and must be deleted separately. This cannot be undone."),
         UI.field("Type the session id (" + id + ") to delete it", typed),
+        // Small items (S6, 7).
+        el("p", { class: "muted small", id: "deleteNote" }, "Typing the id is the confirmation: Delete session then deletes the session at once, with no further question, and it cannot be restored."),
         el("div", { class: "actions" }, [remove]),
         deleteStatus
+      ]);
+      // Records and exports (16 December 2026, A5): withdraw one participant's answers from the closed
+      // session, without a shell (POST /api/sessions/:id/withdraw). Asks for the side, the table number
+      // and the session id typed in full; docs/withdrawal.md says what else must be cleared, and by whom.
+      var wSide = el("select", { id: "withdrawSide" }, [el("option", { value: "" }, "Choose the side")].concat(groupSides.map(function (k) { return el("option", { value: k }, (sides[k] && sides[k].name) || k); })));
+      var wSeat = el("select", { id: "withdrawSeat" }, [el("option", { value: "" }, "Choose the table number")].concat([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].map(function (n) { return el("option", { value: "P" + n }, "P" + n); })));
+      var wTyped = el("input", { type: "text", id: "withdrawConfirm", autocomplete: "off", spellcheck: "false" });
+      var wButton = el("button", { type: "button", class: "btn btn-danger", id: "withdrawButton", disabled: true }, "Withdraw this participant's answers");
+      var wStatus = el("p", { class: "muted", role: "status", id: "withdrawStatus" });
+      function wReady() { wButton.disabled = !wSide.value || !wSeat.value || wTyped.value.trim() !== id; }
+      [wSide, wSeat].forEach(function (c) { c.addEventListener("change", wReady); });
+      wTyped.addEventListener("input", wReady);
+      wButton.addEventListener("click", function () {
+        if (wButton.disabled) return;
+        var side = wSide.value, seat = wSeat.value, name = (sides[side] && sides[side].name) || side;
+        wButton.disabled = true;
+        wStatus.textContent = "Withdrawing table " + seat + " of " + name + ".";
+        api("POST", "/api/sessions/" + encodeURIComponent(id) + "/withdraw", { side: side, seat: seat, confirm: wTyped.value.trim() }).then(function (res) {
+          var w = (res && res.withdrawn) || {};
+          wStatus.textContent = "Withdrawn: table " + seat + " of " + name + ". Its answers are gone from the server (" + (w.events || 0) + " logged events emptied, " + (w.tokens || 0) + " sign-ins ended). Exports downloaded before now still hold them: clear those as the withdrawal procedure says.";
+          wTyped.value = ""; wSeat.value = ""; wReady();
+        }, function (err) { wStatus.textContent = "Not withdrawn: " + err.message; wReady(); });
+      });
+      UI.append(node, [
+        el("h3", null, "Withdraw one participant's answers"),
+        el("p", null, "For a participant who asks for their answers to be removed. This removes that table number's consent, opening answers, poll answers and survey answers from the server, empties its entries in the event log and ends its phone's sign-ins. Every other answer stays as it is. Exports downloaded before now are copies and must be cleared separately, as the withdrawal procedure says. This cannot be undone."),
+        UI.field("Side", wSide), UI.field("Table number", wSeat),
+        UI.field("Type the session id (" + id + ") to withdraw", wTyped),
+        el("div", { class: "actions" }, [wButton]),
+        wStatus
       ]);
     });
 
@@ -4778,6 +6133,9 @@
       var fake = { content: { sides: sides }, debrief: s.debrief };
       UI.append(node, [el("h2", { class: "section-head" }, "Debrief"), debriefView(fake, shape.debrief(fake))]);
     });
+
+    // Console simplification: the Run view's strip, next action, "Needs you", tabs and the place of every card.
+    ctx.run.update(s, ai, adj);
   }
 
   // What a record view shows as the public statement: "No public statement" when the group chose
@@ -5324,7 +6682,8 @@
       var instruction = (full.survey.scales && full.survey.scales.likert5 && full.survey.scales.likert5.instruction) || "Rate from 1 (Strongly Disagree) to 5 (Strongly Agree)";
       pack.appendChild(page(briefingKicker + " · Participant ____", "Survey", [el("p", { class: "lede" }, instruction.replace(/\.?$/, ".")), paperSurvey(full.survey.post, full.survey.scales, offerNa), paperSurvey(full.survey.written, full.survey.scales, false)]));
     }
-    return pack;
+    // Reading load: paper has no folds; every More detail and full text is printed open.
+    return UI.openFolds(pack);
   }
 
   // WP5 review fixes (brief 10.1): the facilitator's run sheet with timings, from the session's settings
@@ -5336,12 +6695,16 @@
     if (!pk || !pk.turns) return null;
     var m = pk.stepMinutes || {};
     var scale = pk.timeScale || 1;
-    var mins = function (k) { var v = Number(m[k]); return isFinite(v) ? Math.round(v * scale * 10) / 10 : 0; };
+    // Rules and system (A9): where a turn has its own step times or length, the sheet times that turn by them.
+    var turnNow = 1;
+    var mins = function (k) { var own = pk.stepMinutesByTurn && pk.stepMinutesByTurn[String(turnNow)]; var v = Number((own || m)[k]); return isFinite(v) ? Math.round(v * scale * 10) / 10 : 0; };
+    var clockOf = function (n) { var own = pk.turnMinutesByTurn && pk.turnMinutesByTurn[String(n)]; return own || pk.turnMinutes; };
     var clockAt = function (t) { var h = Math.floor(t / 60), mm = Math.round(t % 60); return (h ? h + " h " : "") + mm + " min"; };
     var rows = [];
     rows.push(["Before Turn 1", "Setup, then Briefing", "Teams join with their codes; phones consent and answer the opening questions; each team device reads the onboarding screen and the brief. Check the live strip: one writing device per team, phones connected."]);
     var at = 0;
     for (var n = 1; n <= pk.turns; n++) {
+      turnNow = n;
       var turnStart = at;
       rows.push(["T+" + clockAt(at), "Turn " + n + ": Situation (" + mins("situation") + " min)", "Advance to Turn " + n + (n === 1 ? "; start the clock if it does not start itself." : ". The clock starts by itself where set.")]);
       at += mins("situation");
@@ -5352,7 +6715,7 @@
       rows.push(["T+" + clockAt(at), "Turn " + n + ": Commit (" + mins("commit") + " min)", "A notice if needed (\u201cFive minutes to the decision\u201d). At zero the clock acts as set (on timeout: " + (pk.onTimeout || "saved").replace(/_/g, " ") + ")."]);
       at += mins("commit");
       rows.push(["T+" + clockAt(at), "Turn " + n + ": Report-back", "Adjudicate and publish the report-back" + (n < pk.turns ? (n === 1 ? "; confirm the Turn 2 branch; then advance to Turn " + (n + 1) + "." : "; then advance to Turn " + (n + 1) + ".") : "; then release the survey.")]);
-      if (pk.turnMinutes) rows[rows.length - 1][2] += " The turn's clock was set to " + pk.turnMinutes + " min (from T+" + clockAt(turnStart) + ").";
+      if (clockOf(n)) rows[rows.length - 1][2] += " The turn's clock was set to " + clockOf(n) + " min (from T+" + clockAt(turnStart) + ").";
     }
     rows.push(["After the last turn", "Survey, then Debrief", "Release the survey; phones answer it (it stays open through the debrief). In the debrief open the projector link and show each turn in order, then the claims."]);
     var table = el("table", { class: "run-sheet" }, [
@@ -5440,6 +6803,48 @@
   // WP5 review fixes: #console/preview/<scenario>/<session> prints that session's own pack (its
   // condition, its pinned scenario, its settings); without a session, a new session's defaults in the
   // chosen condition (A, B, or C, which differ in the quick guide: only C offers questions to a system).
+  // Private answers on phones (stage 3, amendment 0.7): each set of questions (full.phoneWindows, the
+  // server's words) per side, each window with its lead-ins, the line above the situation, its button, the
+  // line on the team's screen and its items with their options, as a phone of that side will read them.
+  // The facilitators' only; the wording is marked DRAFT while the file is.
+  var SET_WORDS = { smallest: "Two a turn", full: "Four a turn" };
+  var PLACE_WORDS = { after_situation: "After the situation", after_assessment: "Below the assessment, after its button", top: "At the top of the phone" };
+  function previewWindows(full) {
+    var wrap = el("section", { class: "card preview-windows" }, [el("h2", null, "Private answers on phones")]);
+    full.phoneWindows.forEach(function (set) {
+      var card = el("div", { class: "preview-window-set", "data-set": set.set }, [
+        el("h3", null, (SET_WORDS[set.set] || set.set) + " · version " + (set.version || "?")),
+        set.draft ? el("p", { class: "notice is-error preview-windows-draft" }, "DRAFT: every question, option, lead-in, button and line below awaits sign-off by the principal investigator, the wargaming lead and the ethics reviewers.") : el("p", { class: "muted" }, "Signed off (" + (set.status || "") + ")."),
+        // Fix S8: a set this scenario cannot use is named, with the server's reason, and not drawn.
+        set.unavailable ? el("p", { class: "notice preview-windows-unavailable" }, set.unavailable) : null
+      ]);
+      Object.keys(set.sides || {}).forEach(function (side) {
+        var sideBox = el("div", { class: "preview-window-side", "data-side": side }, [el("h4", null, (full.sides[side] || {}).name || side)]);
+        (set.sides[side] || []).forEach(function (w) {
+          var items = el("ol", { class: "preview-window-items" }, (w.items || []).map(function (it) {
+            var opts = (it.options || []).map(function (o) { return (it.kind === "ladder" ? o.rung + " · " : "") + (o.label || ""); });
+            var scale = it.kind === "slider" ? " (" + it.min + " to " + it.max + (it.minLabel || it.maxLabel ? ": " + (it.minLabel || "") + " … " + (it.maxLabel || "") : "") + ")" : "";
+            return el("li", { "data-item": it.id }, [el("span", null, (it.text || "") + scale + (it.fromTurn ? " (from Turn " + it.fromTurn + ")" : "")), opts.length ? UI.list(opts) : null]);
+          }));
+          sideBox.appendChild(el("div", { class: "card is-quiet preview-window", "data-window": w.id }, [
+            el("p", null, [el("strong", { class: "mono" }, w.id), " · " + (PLACE_WORDS[w.place] || w.place)]),
+            el("dl", { class: "pairs" }, [
+              el("dt", null, "Lead-in, Turn 1"), el("dd", null, w.leadIn.first || "—"),
+              el("dt", null, "Lead-in, later turns"), el("dd", null, w.leadIn.later || "—"),
+              w.top ? el("dt", null, "Line above the situation") : null, w.top ? el("dd", null, w.top) : null,
+              w.button ? el("dt", null, "Button") : null, w.button ? el("dd", null, w.button) : null,
+              w.terminal ? el("dt", null, "Line on the team's screen") : null, w.terminal ? el("dd", null, w.terminal) : null
+            ]),
+            items
+          ]));
+        });
+        card.appendChild(sideBox);
+      });
+      wrap.appendChild(card);
+    });
+    return wrap;
+  }
+
   function renderConsolePreview(scenarioId, sessionId) {
     setPoll(null);
     show("console:preview:" + (scenarioId || "") + ":" + (sessionId || ""), function (root) {
@@ -5462,8 +6867,12 @@
       var controls = el("div", { class: "card no-print preview-controls" }, [variant.node, sideHolder, el("div", { class: "actions" }, [printPack, printSheet]), note]);
       var packHolder = el("div", { class: "screen" });
       var sheetHolder = el("div", { class: "screen" });
+      // Private answers on phones (stage 3, amendment 0.7): the questions as each side's phones will read
+      // them, for the facilitators (never part of the participant pack).
+      var windowsHolder = el("div", { class: "screen no-print", id: "previewWindows" });
       holder.appendChild(controls);
       holder.appendChild(packHolder);
+      holder.appendChild(windowsHolder);
       holder.appendChild(sheetHolder);
       printPack.addEventListener("click", function () { printPart("pack"); });
       printSheet.addEventListener("click", function () { printPart("facilitator"); });
@@ -5478,7 +6887,7 @@
         packHolder.appendChild(participantPack(full, side));
       }
       function load(condition) {
-        UI.clear(packHolder); UI.clear(sheetHolder); UI.clear(sideHolder);
+        UI.clear(packHolder); UI.clear(sheetHolder); UI.clear(sideHolder); UI.clear(windowsHolder);
         packHolder.appendChild(el("p", { class: "muted" }, "Loading."));
         api("GET", "/api/scenarios/" + encodeURIComponent(scenarioId) + "/full?" + (sessionId ? "session=" + encodeURIComponent(sessionId) : "condition=" + encodeURIComponent(condition))).then(function (loaded) {
           full = loaded;
@@ -5489,6 +6898,7 @@
           sideHolder.appendChild(sideRow.node);
           note.textContent = full.survey ? "" : "The baseline and survey forms are not served by this preview; print them separately.";
           renderPack();
+          if (full.phoneWindows && full.phoneWindows.length) windowsHolder.appendChild(previewWindows(full));
           sheetHolder.appendChild(facilitatorSheet(full));
         }, function (err) { UI.clear(packHolder); packHolder.appendChild(el("div", { class: "notice is-error" }, "Could not load: " + err.message)); });
       }
@@ -5549,10 +6959,20 @@
       var summary = el("div", { class: "notice", id: "preflightSummary", role: "status" }, "Running the checks.");
       var list = el("div", { class: "screen", id: "preflightChecks" });
       var again = el("button", { type: "button", class: "btn btn-primary", id: "preflightRun" }, "Run the checks again");
+      // The model record (16 December 2026): every battery recorded on this server, newest first, each
+      // with its JSON and its report to download (Control only; nothing of a record is kept in this page).
+      var records = el("div", { class: "card", id: "modelRecords" }, [el("div", { class: "card-title" }, [el("h3", null, "Model records")]), el("p", { class: "muted" }, "Loading.")]);
+      // Console polish (D5): with no retention basis recorded, a banner at the top of the page (the Data
+      // retention check below says what to run).
+      // Console polish (D10): the model records are listed below every check; this goes straight to them.
+      var recordsLink = el("button", { type: "button", class: "btn btn-small btn-quiet", id: "preflightRecordsLink" }, "Go to the model records");
+      recordsLink.addEventListener("click", function () { records.scrollIntoView({ block: "start" }); });
+      var retentionBanner = el("div", { class: "run-banner", id: "preflightRetentionBanner", role: "alert" });
+      retentionBanner.hidden = true;
       root.appendChild(el("div", { class: "screen" }, [
         el("p", { class: "kicker" }, "Facilitator console"), el("h1", null, "Pre-flight check"), consoleNav(),
         el("p", { class: "lede" }, "Run this on the day, from the room's network, before any session with participants. It makes three short calls to the model (nothing from any session is sent) and takes under a minute with the live model."),
-        summary, list, el("div", { class: "actions" }, [again])
+        retentionBanner, summary, el("p", { class: "small" }, recordsLink), list, el("div", { class: "actions" }, [again]), records
       ]));
       var rows = {};
       function row(key, title) {
@@ -5590,11 +7010,14 @@
         summary.className = "notice"; summary.textContent = "Running the checks.";
         var server = row("server", "Lab server");
         var provider = row("provider", "Model provider");
-        var zdr = row("zdr", "Zero data retention");
+        var oneModel = row("onemodel", "One model for every answer");
+        var retention = row("retention", "Data retention");
         var consent = row("consent", "Consent wording");
         var content = row("content", "Content files");
         var volume = row("volume", "Where the records are kept");
         var clock = row("clock", "Clocks");
+        var stepTimes = row("steptimes", "Step times of the open sessions");
+        var modelRecord = row("modelrecord", "Model record (the battery)");
         var chat = row("chat", "Model: a short answer (time to first text)");
         var reasoning = row("reasoning", "Model: a structured reasoning call");
         var stream = row("stream", "Streaming to this browser through the public address");
@@ -5605,27 +7028,45 @@
           var t1 = Date.now();
           var p = st.provider || {};
           server.set("pass", "Answering at " + API_BASE_LABEL() + " · version " + (st.version || "unknown") + " · commit " + (st.commit || "unknown") + " · " + (st.openSessions || 0) + " open session" + (st.openSessions === 1 ? "" : "s") + ".");
-          var fallbacksText = p.fallbacks === "off" ? "another model never answers a declined call (AI_FALLBACKS=off)" : "another model may answer a call the configured model declines (the provider's refusal fallback; set AI_FALLBACKS=off to stop it)";
-          if (!p.available) provider.set("fail", "The " + (p.mode || "model") + " provider is not available: " + (p.reason || "no reason given") + ".", "check the key and the server's log (journalctl -u belfer-lab -n 50), then belfer-lab-setup update.");
-          else if (p.mode === "mock") provider.set("fail", "The server runs the mock provider: no model is called, and sessions are rehearsals only (MOCK PROVIDER). " + (p.keyPresent ? "A key is set but AI_PROVIDER is mock." : "No API key is set."), "on the server, run belfer-lab-setup set-api-key, then belfer-lab-setup update, then run this page again (deploy/README.md, \"Going live with the model\").");
+          // Rules and system (16 December 2026, A7c): a command that changes a setting on the server
+          // (set-api-key, fallbacks, retention) restarts the lab server by itself; where a release has to be
+          // installed, the advice names it (belfer-lab-setup update <release>), since a plain update stops
+          // on a server pinned to a release.
+          if (!p.available) provider.set("fail", "The " + (p.mode || "model") + " provider is not available: " + (p.reason || "no reason given") + ".", "check the key (belfer-lab-setup set-api-key) and the server's log (journalctl -u belfer-lab -n 50). If the log names a missing package, install the release again: belfer-lab-setup update <release>.");
+          else if (p.mode === "mock") provider.set("fail", "The server runs the mock provider: no model is called, and sessions are rehearsals only (MOCK PROVIDER). " + (p.keyPresent ? "A key is set but AI_PROVIDER is mock." : "No API key is set."), "on the server, run belfer-lab-setup set-api-key (it saves the key and restarts the lab server by itself), then run this page again (deploy/README.md, \"Going live with the model\").");
           // Release review fixes (LIVE-11): where session material goes; anything but Anthropic's own API fails.
-          else if (p.mode === "anthropic" && p.baseHostOk === false) provider.set("fail", "Session material would go to " + (p.baseHost || "an unknown host") + ", not api.anthropic.com: ANTHROPIC_BASE_URL is set in the server's environment.", "remove ANTHROPIC_BASE_URL (and ANTHROPIC_AUTH_TOKEN) from /etc/belfer-lab/lab.env, then belfer-lab-setup update.");
-          else if (p.mode === "anthropic") provider.set(p.keyPresent ? "pass" : "fail", "Claude through Anthropic's API (" + (p.baseHost || "api.anthropic.com") + ") · configured model " + (p.model || "—") + " · " + fallbacksText + " · " + (p.keyPresent ? "a key is set" : "no key is set") + ".", p.keyPresent ? null : "on the server, run belfer-lab-setup set-api-key.");
+          else if (p.mode === "anthropic" && p.baseHostOk === false) provider.set("fail", "Session material would go to " + (p.baseHost || "an unknown host") + ", not api.anthropic.com: ANTHROPIC_BASE_URL is set in the server's environment.", "remove ANTHROPIC_BASE_URL (and ANTHROPIC_AUTH_TOKEN) from /etc/belfer-lab/lab.env, then restart the lab server (systemctl restart belfer-lab) and run belfer-lab-setup check.");
+          else if (p.mode === "anthropic") provider.set(p.keyPresent ? "pass" : "fail", "Claude through Anthropic's API (" + (p.baseHost || "api.anthropic.com") + ") · configured model " + (p.model || "—") + " · " + (p.keyPresent ? "a key is set" : "no key is set") + ".", p.keyPresent ? null : "on the server, run belfer-lab-setup set-api-key (it restarts the lab server by itself).");
           else provider.set("pass", "A " + p.mode + " model on the lab's own equipment · model " + (p.model || "—") + ".");
-          if (p.mode === "local") zdr.set("pass", "Not needed: the model runs on the lab's own equipment and no participant text leaves it.");
-          else if (st.zdrConfirmed) zdr.set("pass", "ZDR_CONFIRMED=1 is set: the owner has recorded that zero data retention is confirmed in writing for the project's Anthropic organisation. The server cannot check this itself.");
-          else zdr.set(p.mode === "mock" ? "warn" : "fail", "Zero data retention is not confirmed (ZDR_CONFIRMED is not set). Do not run a condition C or lab-mode session with participants.", "only once Anthropic has confirmed zero data retention in writing and the confirmation is in the ethics file, run belfer-lab-setup confirm-zdr on the server: it sets ZDR_CONFIRMED=1 and restarts the lab server (deploy/README.md, \"Going live with the model\").");
+          // One model for every answer (A6): the refusal fallback, in which another model answers a call
+          // the configured model declines, must be off on the server. A server from before the check
+          // reports only what its provider does (nothing on the mock).
+          var allowed = st.oneModel ? st.oneModel.fallbacks : (p.fallbacks === "default" ? "on" : (p.fallbacks === "off" ? "off" : null));
+          if (allowed === "off") oneModel.set("pass", "Fallback: off. The refusal fallback is off on this server: every call is answered by the configured model" + (p.model && p.mode === "anthropic" ? " (" + p.model + ")" : "") + " or not at all. A call the model declines gets the in-world line (\"The assessment service is not responding\") and is logged; no other model answers.");
+          else if (allowed === "on") oneModel.set("fail", "Fallback: on. The server allows the refusal fallback (AI_FALLBACKS is on): in a session that has it switched on, another model may answer a call the configured model declines, so the session is not answered by one model throughout.", "on the server, run belfer-lab-setup fallbacks off (it sets AI_FALLBACKS=off, restarts the lab server and runs the check), then run this page again.");
+          else oneModel.set("warn", "This server does not say whether it allows the refusal fallback (it runs a release from before this check).", "install the current release (belfer-lab-setup update <release>), then run belfer-lab-setup fallbacks off.");
+          // Data retention (A7): the basis the owner has recorded for sending session text to the provider.
+          var basis = st.retention && st.retention.basis ? st.retention.basis : (st.zdrConfirmed ? "zdr" : "none");
+          if (p.mode === "local") retention.set("pass", "Not needed: the model runs on the lab's own equipment and no participant text leaves it.");
+          else if (basis === "zdr") retention.set("pass", "Recorded basis: zero data retention. The owner has recorded that the provider has confirmed zero data retention in writing for the project's organisation, and that the confirmation is in the ethics file (belfer-lab-setup retention zdr). The server cannot check this itself.");
+          else if (basis === "standard") retention.set("pass", "Recorded basis: the provider's standard terms. The owner has recorded that the ethics approval and the consent wording say the provider's standard terms apply to what participants type (belfer-lab-setup retention standard). The server cannot check this itself.");
+          else retention.set(p.mode === "mock" ? "warn" : "fail", "No basis is recorded for sending participants' text to the model provider. Do not run a condition C or lab-mode session with participants.", "on the server, run one of: belfer-lab-setup retention zdr (once the provider has confirmed zero data retention in writing and the confirmation is in the ethics file), or belfer-lab-setup retention standard (if the ethics approval and the consent wording say the provider's standard terms apply). Either asks for yes and restarts the lab server by itself (deploy/README.md, \"Going live with the model\").");
+          retentionBanner.hidden = !(p.mode !== "local" && basis !== "zdr" && basis !== "standard");
+          UI.clear(retentionBanner);
+          if (!retentionBanner.hidden) retentionBanner.appendChild(el("p", null, el("strong", null, "No basis is recorded for sending participants' text to the model provider. Do not run a condition C or lab-mode session with participants until one is recorded (Data retention, below).")));
           var c = st.consent || {};
-          consent.set(c.loaded ? "pass" : "fail", c.loaded ? "The approved consent wording is loaded." : "No approved consent wording is loaded: participants cannot record consent.", c.loaded ? null : "put Jim's approved wording in lab-server/content/consent.json (or CONSENT_TEXT in the server's environment), then belfer-lab-setup update.");
+          consent.set(c.loaded ? "pass" : "fail", c.loaded ? "The approved consent wording is loaded." : "No approved consent wording is loaded: participants cannot record consent.", c.loaded ? null : "the approved wording is added to the release (lab-server/content/consent.json) and installed on the server with belfer-lab-setup update <release>.");
           var cp = st.contentProblems || { count: 0, errors: 0 };
           content.set(cp.errors ? "fail" : (cp.count ? "warn" : "pass"), cp.count ? cp.count + " problem" + (cp.count === 1 ? "" : "s") + " in the content files (" + cp.errors + " error" + (cp.errors === 1 ? "" : "s") + "; a file with an error is skipped)." : "Every content file loaded without a problem.", cp.count ? "see the banner on the Sessions page for the file and the place of each problem." : null);
           var mount = st.dataDir ? st.dataDir.separateMount : null;
-          volume.set(mount === true ? "pass" : "warn", mount === true ? "The records are on a separate mount: the attached volume, encrypted at rest." : (mount === false ? "The records are on the server's own disk, not on an attached volume." : "The server could not tell whether the records are on a separate mount."), mount === true ? null : "for research data, attach a volume and run belfer-lab-setup update; belfer-lab-setup check reports where the records are.");
+          volume.set(mount === true ? "pass" : "warn", mount === true ? "The records are on a separate mount: the attached volume, encrypted at rest." : (mount === false ? "The records are on the server's own disk, not on an attached volume." : "The server could not tell whether the records are on a separate mount."), mount === true ? null : "for research data, attach a volume, then run belfer-lab-setup update <release> with the release the server runs (it moves the records onto the volume); belfer-lab-setup check reports where the records are.");
           var offset = st.serverTime ? Math.round((Date.parse(st.serverTime) - (t0 + t1) / 2) / 1000) : null;
+          modelRecordRow(modelRecord, st);
           clock.set("pass", offset === null ? "The server did not report its time." : "This device's clock is " + (Math.abs(offset) <= 1 ? "in step with the server's" : Math.abs(offset) + " s " + (offset > 0 ? "behind" : "ahead of") + " the server's") + ". Every countdown runs from the server's clock, so nothing needs to be set.");
+          return stepTimesRow(stepTimes);
         }, function (err) {
-          server.set("fail", "GET /api/preflight failed: " + err.message, err.status === 404 ? "the server predates the pre-flight routes: belfer-lab-setup update." : "check that the lab server is running: belfer-lab-setup check.");
-          ["provider", "zdr", "consent", "content", "volume", "clock"].forEach(function (k) { rows[k].set("fail", "Not checked: the server did not answer."); });
+          server.set("fail", "GET /api/preflight failed: " + err.message, err.status === 404 ? "the server predates the pre-flight routes: install the current release (belfer-lab-setup update <release>)." : "check that the lab server is running: belfer-lab-setup check.");
+          ["provider", "onemodel", "retention", "consent", "content", "volume", "clock", "modelrecord", "steptimes"].forEach(function (k) { rows[k].set("fail", "Not checked: the server did not answer."); });
         }).then(function () {
           chat.set("running", "Calling the model.");
           reasoning.set("running", "Waiting for the short answer first.");
@@ -5640,7 +7081,7 @@
               if (!r.ok) return target.set("fail", "The call failed (" + (r.error && r.error.code) + (r.error && r.error.category ? ", category " + r.error.category : "") + "): " + ((r.error && r.error.message) || "") + " " + describe(r), r.error && r.error.code === "timeout" ? "the model is too slow from here: try again; if it persists, raise the time limits under Advanced or put sides on scripted only." : "check the key, the account's limits and the server's log (journalctl -u belfer-lab -n 50).");
               if (r.provider === "mock") return target.set("warn", "The mock answered: no model was called. " + describe(r), "set the Anthropic key (Model provider, above).");
               var other = configured && r.model && r.model !== configured;
-              if (other || r.fallback_served) return target.set("warn", "A different model served this call than the one configured (" + configured + "): " + describe(r), "the provider's refusal fallback answered; decide with Jim and Peter whether AI_FALLBACKS should be off for research sessions.");
+              if (other || r.fallback_served) return target.set("warn", "A different model served this call than the one configured (" + configured + "): " + describe(r), "this check asks for no refusal fallback, so no other model should answer: compare AI_MODEL in /etc/belfer-lab/lab.env with the model id served, run belfer-lab-setup model-check on the server, and do not run a session with participants until it is explained.");
               // Release review fixes (LIVE-5): a toy prompt of a few dozen tokens: its time is a connectivity check only.
               if (kind === "chat" && r.ttft_ms != null && r.ttft_ms > FIRST_TEXT_TARGET_MS) return target.set("warn", "Slow even on this short connectivity check (a prompt of a few dozen tokens): " + describe(r), "run the check again; if it stays slow, consider effort low for answers (Advanced) or fast speed.");
               if (kind === "chat") return target.set("pass", "Connectivity check: " + describe(r) + " A real answer carries 5,000 to 7,000 tokens of materials: judge the three-second target on a condition C rehearsal's own answers (ai.csv ttft_ms).");
@@ -5668,7 +7109,7 @@
             var serverFirst = last.server_first_text_ms;
             var lag = browserFirst !== null && serverFirst != null ? browserFirst - serverFirst : null;
             var measured = "First text in this browser after " + secondsText(browserFirst) + " (the server had it after " + secondsText(serverFirst) + "); complete after " + secondsText(total) + " in " + chunks + " piece" + (chunks === 1 ? "" : "s") + "; served model " + ((last.measurement && last.measurement.model) || "—") + ".";
-            if (lag !== null && lag > 2000) return stream.set("warn", measured + " The first words reached this browser " + secondsText(lag) + " after the server sent them: something between is holding the stream.", "check that deploy/Caddyfile is installed (compression off and immediate flushing for the stream routes): belfer-lab-setup update.");
+            if (lag !== null && lag > 2000) return stream.set("warn", measured + " The first words reached this browser " + secondsText(lag) + " after the server sent them: something between is holding the stream.", "check that deploy/Caddyfile is installed (compression off and immediate flushing for the stream routes): belfer-lab-setup update <release> installs it again.");
             if (browserFirst !== null && browserFirst > FIRST_TEXT_TARGET_MS) return stream.set("warn", measured + " Slower than the brief's three seconds.", "run it again; if it stays slow, see the model checks above.");
             stream.set(last.measurement && last.measurement.provider === "mock" ? "warn" : "pass", measured + (last.measurement && last.measurement.provider === "mock" ? " (The mock answered: no model was called.)" : ""));
           }, function (err) {
@@ -5676,9 +7117,78 @@
           });
         }).then(finish, finish);
       }
-      again.addEventListener("click", run);
+      again.addEventListener("click", function () { run(); listModelRecords(records); });
       run();
+      listModelRecords(records);
     });
+  }
+
+  // Console polish (D9): each open session whose step times add up to more than a turn lasts (the
+  // session's Settings card says the same), one line per session. Read from each open session's page.
+  function stepTimesRow(target) {
+    return api("GET", "/api/sessions").then(function (r) {
+      var open = ((r && r.sessions) || r || []).filter(function (x) { return x && x.status !== "closed"; });
+      if (!open.length) return target.set("pass", "No open session.");
+      return Promise.all(open.map(function (x) { return api("GET", "/api/sessions/" + encodeURIComponent(x.id)).then(function (full) { return full; }, function () { return null; }); })).then(function (all) {
+        // Console polish review (R2): only turns still to open; a turn already played, or a session at the
+        // survey or the debrief, can no longer be corrected and is left out.
+        var lines = [], past = 0, checked = 0;
+        all.forEach(function (full) {
+          if (!full) return;
+          var o = runViewUI().pendingStepOverruns(full);
+          if (o === null) { past++; return; }
+          checked++;
+          if (o.length) lines.push((full.label || full.id) + " (" + full.id + "): " + o.map(function (x) { return "Turn " + x.turn + " lasts " + x.turnMinutes + " minutes, its step times add up to " + x.stepMinutes; }).join("; ") + ".");
+        });
+        var left = past ? " " + past + " open session" + (past === 1 ? " is" : "s are") + " past play (survey or debrief) and left out." : "";
+        if (!lines.length) return target.set("pass", (checked ? "In each of the " + checked + " open session" + (checked === 1 ? "" : "s") + " still in play, every turn still to open lasts at least as long as its step times." : "No open session is still in play.") + left);
+        target.set("warn", "Turns still to open: " + lines.join(" ") + left, "shorten that turn's step times or lengthen the turn in the session's Settings card (A turn's own step times), before the turn opens.");
+      });
+    }, function (err) { target.set("warn", "The open sessions could not be read: " + err.message); });
+  }
+
+  // The model record's row on the pre-flight page: the latest battery's date, commit and verdict. A
+  // warning (never a failure: after the freeze a missed mark is recorded and the event runs flagged)
+  // when there is none, when the latest full battery missed a mark, or ran on another commit.
+  function modelRecordRow(target, st) {
+    var m = st.modelRecords;
+    if (!m) return target.set("warn", "This server does not list model records (it runs a release from before the battery).", "install the current release (belfer-lab-setup update <release>).");
+    var full = m.latestFull, latest = m.latest;
+    if (!latest) return target.set("warn", "No model record on this server yet. The full battery is run before the pilot and after any change to the model, the prompts or the Spring text.", "on the server, run belfer-lab-setup battery (it takes hours; belfer-lab-setup battery --quick checks it runs).");
+    function said(r) { return r.date + ", commit " + r.commit + ", " + (r.mode === "full" ? "full battery" : r.mode === "quick" ? "quick battery" : "part of the battery") + " (" + r.runs_per_call + " run" + (r.runs_per_call === 1 ? "" : "s") + " per call), " + (r.verdict === "pass" ? "met every pass mark" : "missed a pass mark") + "."; }
+    var missed = function (r) { return (r.marks || []).filter(function (x) { return !x.passed; }).map(function (x) { return x.label; }).join("; "); };
+    if (!full) return target.set("warn", "Latest: " + said(latest) + " No full battery is recorded yet.", "on the server, run belfer-lab-setup battery.");
+    if (full.verdict !== "pass") return target.set("warn", "Latest full battery: " + said(full) + " Missed: " + missed(full) + ".", "read the record (Model records, below) before the event; after the freeze the event runs flagged (docs/go-live.md).");
+    if (st.commit && full.commit !== st.commit) return target.set("warn", "Latest full battery: " + said(full) + " This server now runs commit " + st.commit + ".", "after a change to the model, the prompts or the Spring text, run belfer-lab-setup battery again.");
+    // Review fixes (R5): the record must be of the model this server now runs.
+    var nowModel = st.provider && st.provider.model;
+    if (!nowModel || full.configured_model !== nowModel) return target.set("warn", "Latest full battery: " + said(full) + " It measured " + (full.configured_model || "an unnamed model") + (full.provider ? " (" + full.provider + ")" : "") + ", but this server now runs " + (nowModel || "no named model") + ".", "run belfer-lab-setup battery on the model the sessions will use.");
+    target.set("pass", "Latest full battery: " + said(full) + " Model: " + full.configured_model + ".");
+  }
+
+  function listModelRecords(holder) {
+    var title = holder.querySelector(".card-title");
+    UI.clear(holder);
+    holder.appendChild(title);
+    return api("GET", "/api/preflight/model-records").then(function (r) {
+      var list = (r && r.records) || [];
+      if (!list.length) { holder.appendChild(el("p", { class: "muted", id: "modelRecordsNone" }, "None yet. On the server: belfer-lab-setup battery.")); return; }
+      list.forEach(function (rec) {
+        var buttons = [];
+        [["json", "Record (JSON)"], ["md", "Report (Markdown)"]].forEach(function (f) {
+          if (!rec.files || !rec.files[f[0]]) return;
+          var file = rec.name + "." + f[0];
+          var b = el("button", { type: "button", class: "btn btn-small", "data-file": file }, f[1]);
+          b.addEventListener("click", function () { download("/api/preflight/model-records/" + encodeURIComponent(file), file).catch(function (err) { b.parentNode.appendChild(el("span", { class: "notice is-error" }, err.message)); }); });
+          buttons.push(b);
+        });
+        holder.appendChild(el("div", { class: "model-record", "data-record": rec.name, "data-verdict": rec.verdict || "" }, [
+          // Console polish (D10): each entry names its provider; a battery the mock answered says so.
+          el("p", null, [el("strong", null, rec.date + " · commit " + rec.commit + " · " + rec.mode), " · " + (rec.provider === "mock" ? "the mock answered (no model was called; not a record of a model)" : (rec.verdict === "pass" ? "met every pass mark" : "missed a pass mark")) + " · provider " + (rec.provider || "not recorded") + (rec.configured_model ? " · " + rec.configured_model : "")]),
+          el("div", { class: "actions" }, buttons)
+        ]));
+      });
+    }, function (err) { holder.appendChild(el("p", { class: "notice is-error" }, "The model records could not be listed: " + err.message)); });
   }
 
   // The address the console talks to (the lab server's public address when the client is hosted).
@@ -5816,13 +7326,22 @@
         // information), read only. Each side's panel lives across card redraws, so the disclosures
         // the observer opened stay open.
         ctx.follow = ctx.follow || {};
+        // Review fixes (R10): each observed side's time notice lives across card redraws and is set at
+        // every refresh (only while it is still true: participants.js timeNoticeLine).
+        ctx.tlines = ctx.tlines || {};
+        Object.keys(sides).forEach(function (side) {
+          var v = sides[side] || {};
+          if (!Array.isArray(v.timeNotices)) return;
+          var line = ctx.tlines[side] || (ctx.tlines[side] = parts.timeNoticeLine(side));
+          line.set({ session: s, timeNotices: v.timeNotices });
+        });
         Object.keys(sides).forEach(function (side) {
           var v = sides[side] || {};
           if (!v.reportBacks && !v.channels) return;
           var panel = ctx.follow[side] || (ctx.follow[side] = team.followPanel());
           var ch = v.channels || {};
           // Release review fixes (R-16, R-07): with Control's notices to the side and its delivered verification results.
-          panel.set({ reportBacks: v.reportBacks || {}, inbox: (ch.hotline && ch.hotline.inbox) || [], requests: ch.requests || [], notices: ch.notices || [], injects: v.injects || [], broadcasts: v.broadcasts || [], verifications: team.verificationsOf({ content: {} }, v.actions || {}), otherName: observedOtherName(me, side) });
+          panel.set({ reportBacks: v.reportBacks || {}, inbox: (ch.hotline && ch.hotline.inbox) || [], requests: ch.requests || [], notices: ch.notices || [], injects: v.injects || [], broadcasts: v.broadcasts || [], verifications: team.verificationsOf({ content: {} }, v.actions || {}), otherName: observedOtherName(me, side), timeNotices: v.timeNotices || [], turn: isTurnStage(s.stage) ? turnOfStage(s.stage) : null });
         });
         var json = JSON.stringify([Object.keys(sides).map(function (k) { var v = sides[k] || {}; return [k, v.name, v.kind, v.ready, v.draft, v.drafts, v.assessments, v.submissions, v.step && v.step.step, v.step && v.step.turn, v.ladder, v.dissents]; }), s.stage, me.scope, !!(me.content && me.content.levers)]);
         if (json === ctx.last) return;
@@ -5846,6 +7365,8 @@
             strip.set(v.step, v.timer, shape.now(me), isTurnStage(s.stage));
             ctx.clocks[side] = strip;
             card.appendChild(strip.node);
+            // Review fixes (R10): the side's time notice, under its step, where a note-taker sees it.
+            if (ctx.tlines && ctx.tlines[side]) card.appendChild(ctx.tlines[side].node);
           }
           // The observer payload sends sides[side].draft (as the group payload's `draft`); the
           // facilitator's stored session names the same thing `drafts` (docs/decisions.md).
@@ -5860,7 +7381,7 @@
             // Release review fixes (R-16): read with the decision form's wording and the side's own ladder,
             // as the team's own review reads it (the rung's label, goal, factors, main reason, "only if").
             var asTeam = { content: { levers: (me.content && me.content.levers) || null, ladder: v.ladder || null, ladderBeside: v.ladderBeside || null, ladderNames: v.ladderNames || null } };
-            card.appendChild(recordView(asTeam, sub ? (sub.record || sub) : draft, { assessments: a, statement: statementShown(sub, draft.statement) }));
+            card.appendChild(recordView(asTeam, sub ? (sub.record || sub) : draft, { assessments: a, statement: statementShown(sub, draft.statement), tone: toneShown(sub, draft) }));
             var dis = (v.dissents && v.dissents[String(tn)]) || [];
             if (dis.length) card.appendChild(el("div", { class: "dissents", "data-side": side }, [el("p", { class: "small" }, dis.length + " dissent" + (dis.length === 1 ? "" : "s") + " recorded:"), UI.list(dis.map(function (d) { return d.text; }))]));
           });
@@ -5891,7 +7412,10 @@
     if (auth.token() && auth.role() === "facilitator") return "#console";
     return "#";
   }
+  // The sign-in the page was last drawn for (the pageshow handler below compares it).
+  var routedToken = null;
   function route() {
+    routedToken = auth.token();
     var parsed = parseHash(location.hash);
     if (topHome) topHome.setAttribute("href", homeHash(parsed));
     // WP5b: a projector link (#projector=<key>): the key goes into this tab's sessionStorage and out of
@@ -5910,6 +7434,12 @@
       history.replaceState(null, "", location.pathname + location.search + cleanHash);
       store.remove("closed");
       if (after === "p") {
+        // Release 4 (B4): the same code scanned again on a phone that kept its sign-in comes back on it (its
+        // own table number); any other code signs the phone out of the kept one first.
+        // Final read (PH-A, PH-B): a signed-in tab that scans its own code again stays where it is, also when a tab
+        // of another code has since become the one the browser keeps.
+        if (!auth.token() || !auth.participant()) { if (phoneKeep.usable(code)) return renderPhoneReturn(code); }
+        else if ((phoneKeep.read() && phoneKeep.check(code) === (phoneKeep.read() || {}).check && auth.token() === phoneKeep.read().token) || phoneKeep.check(code) === store.get("phoneCheck")) return renderParticipant(parseHash("#p"));
         auth.signOut();
         gateWith(code, "p").catch(function (err) { renderGate({ participant: true, message: gateErrorText(err) }); });
         return;
@@ -5936,6 +7466,37 @@
     }
     renderGate();
   }
+
+  // Console simplification (16 December 2026): the Escalation Lab link in the top bar leaves the lab. From
+  // the facilitator's console it signs Control out first (the server forgets the token, POST /api/signout,
+  // and the tab forgets it), so Back lands on the code box and a console left open on a shared laptop asks
+  // for the code again. A team terminal, a phone, an observer and the projector keep their sign-in: the
+  // link simply leaves. A click that opens the link in a new tab or window signs nothing out.
+  var elLink = document.querySelector(".topbar .el-link");
+  if (elLink) elLink.addEventListener("click", function (e) {
+    if (e.defaultPrevented || e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+    if (!auth.token() || auth.role() !== "facilitator") return;
+    var parsed = parseHash(location.hash);
+    if (parsed.path === "projector" || parsed.params.projector) return;
+    e.preventDefault();
+    // Review fixes (R6): text typed in the console and not sent is lost on leaving; ask once first.
+    var views = (current.ctx && current.ctx.views) || {};
+    var edited = Object.keys(views).some(function (k) { var v = views[k]; return v && v.node && v.snapshot && document.body.contains(v.node) && viewEdited(v); });
+    if (edited && !window.confirm("Leave and sign out? Text you have typed and not sent will be lost.")) return;
+    var href = elLink.href;
+    setPoll(null);
+    var leave = function () {
+      auth.signOut();
+      // The lab's own address without the console's path: Back shows the code box.
+      try { history.replaceState(null, "", location.pathname + location.search); } catch (err) { /* the address stays; the gate still shows */ }
+      location.assign(href);
+    };
+    api("POST", "/api/signout", {}).then(leave, leave);
+  });
+  // A page restored from the browser's back-forward cache is drawn again only when the sign-in changed
+  // while it was away (after the link above, nobody is signed in: the code box). Review fixes (R5): a team
+  // terminal or a phone that kept its sign-in keeps its page as it was, with any text typed and not sent.
+  window.addEventListener("pageshow", function (e) { if (e.persisted && auth.token() !== routedToken) { current.key = null; route(); } });
 
   window.addEventListener("hashchange", route);
   route();

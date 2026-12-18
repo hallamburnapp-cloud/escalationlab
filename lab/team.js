@@ -34,6 +34,17 @@
     // arrives as "information", so the data never names the mechanism).
     var INJECT_TAGS = { inject: "FACILITATOR INJECT", agency: "AGENCY REPORT", third_party: "THIRD-PARTY STATEMENT", information: "NEW INFORMATION" };
     function injectTag(kind) { return INJECT_TAGS[kind] || INJECT_TAGS.inject; }
+    // Reading load (16 December 2026): a note with more behind it (an agency note, say) shows its first
+    // part, and the rest in a fold of its own, closed by default. logAs: "team" or "phone" when this
+    // device may log the opening (the note's key names it to the server); an observer's reading, and a
+    // note read inside a report-back (no key), log nothing.
+    function noteDetail(note, logAs) {
+      if (!note || !note.detail) return null;
+      return UI.fold("More detail", [UI.paras(note.detail)], {
+        className: "note-detail", key: note.key ? "note." + note.key : null, attrs: { "data-detail": "note" },
+        onOpen: note.key && logAs ? function () { core.logDetail(logAs, "note_detail_opened", { note: note.key }); } : null
+      });
+    }
 
     var ASK_KINDS = {
       clarification: { label: "A question about the materials", answer: "Answer to your question", asked: "Your question" },
@@ -121,7 +132,7 @@
     function injectsOf(me) {
       var turns = shape.content(me).turns || {};
       var out = [];
-      Object.keys(turns).forEach(function (n) { (turns[n].injects || []).forEach(function (i) { out.push({ t: i.t, turn: Number(n), text: i.text, kind: i.kind || "inject" }); }); });
+      Object.keys(turns).forEach(function (n) { (turns[n].injects || []).forEach(function (i) { out.push({ t: i.t, turn: Number(n), text: i.text, kind: i.kind || "inject", detail: i.detail, key: i.key }); }); });
       return out;
     }
     // The other side's answers to this side's proposals, and this side's own answers, by proposal id.
@@ -153,7 +164,7 @@
       if (rb.hotline && rb.hotline.length) wrap.appendChild(el("div", { class: "card is-flag" }, [el("h2", null, "Hotline message received"), UI.list(rb.hotline, false, "plain")]));
       if (rb.narrative) wrap.appendChild(el("div", { class: "card prose report-narrative" }, [el("h2", null, "What happened"), UI.paras(rb.narrative)]));
       (rb.events || []).forEach(function (e) {
-        wrap.appendChild(el("div", { class: "inject report-event", role: "note", "data-event": e.id || null }, [el("span", { class: "inject-tag" }, injectTag(e.kind)), UI.paras(e.text)]));
+        wrap.appendChild(el("div", { class: "inject report-event", role: "note", "data-event": e.id || null }, [el("span", { class: "inject-tag" }, injectTag(e.kind)), UI.paras(e.text), noteDetail(e, null)]));
       });
       return wrap;
     }
@@ -553,12 +564,15 @@
       var note = el("p", { class: "muted", role: "status" });
       var list = el("div", { class: "chan-list dissent-list" });
       var cur = me;
-      var button = UI.confirmButton(def.label || "Record a dissent", "Record this dissent against the group's decision for Turn " + turn + "? It cannot be withdrawn.", function () {
+      // send(): records what the box holds (POST /api/me/dissent). It is the card's own button's action, and
+      // Review's Submit calls it first when the box holds unsent text (release 4, review S1), so a dissent
+      // typed on Review is recorded with the group's advice. The promise rejects with the line shown.
+      function send() {
         var text = input.value.trim();
-        if (!text) { note.textContent = "Write the dissent first."; return; }
-        if (UI.wordCount(text) > max) { note.textContent = "The dissent is over " + max + " words."; return; }
+        if (!text) { note.textContent = "Write the dissent first."; return Promise.reject(new Error(note.textContent)); }
+        if (UI.wordCount(text) > max) { note.textContent = "The dissent is over " + max + " words."; return Promise.reject(new Error(note.textContent)); }
         button.setDisabled(true);
-        api("POST", "/api/me/dissent", { turn: turn, text: text }).then(function (res) {
+        return api("POST", "/api/me/dissent", { turn: turn, text: text }).then(function (res) {
           clear();
           countLine(count, "", max);
           note.textContent = "Dissent recorded.";
@@ -570,7 +584,11 @@
         }, function (err) {
           button.setDisabled(false);
           note.textContent = err.code === "statements_released" ? "The report-back for this turn is out, so no dissent can be recorded for it now." : "Could not record the dissent: " + err.message;
+          throw new Error(note.textContent);
         });
+      }
+      var button = UI.confirmButton(def.label || "Record a dissent", "Record this dissent against the group's decision for Turn " + turn + "? It cannot be withdrawn.", function () {
+        send().catch(function () {});
       }, { class: "btn-quiet" });
       var node = el("section", { class: "card dissent-card", "aria-label": def.label || "Record a dissent" }, [
         el("h2", null, def.label || "Record a dissent"),
@@ -595,7 +613,11 @@
         items.forEach(function (d) { list.appendChild(el("div", { class: "msg is-user chan-msg", "data-dissent": d.id || null }, [el("span", { class: "msg-role" }, "Dissent · " + clock(d.t)), UI.paras(d.text)])); });
       }
       update(me);
-      return { node: node, update: update };
+      return {
+        node: node, update: update, send: send,
+        pending: function () { return input.value.trim(); },
+        tooLong: function () { return UI.wordCount(input.value.trim()) > max ? "The dissent is over " + max + " words." : ""; }
+      };
     }
 
     // ------------------------------------------------------------------ read-only follow views
@@ -606,6 +628,8 @@
     // otherName }. Read only: nothing here sends anything.
     function followView(data) {
       var wrap = el("div", { class: "follow-received" });
+      // Team screens (B1): the observer reads the side's time notice at the top of the side's card, under
+      // its step (review fixes R10: lab/app.js), not here at the foot of the page.
       // Release review fixes (R-16): Control's notices to the side, as its team reads them (the observer).
       (data.broadcasts || []).forEach(function (n) {
         wrap.appendChild(el("div", { class: "broadcast", "data-notice": n.id }, [el("span", { class: "badge is-amber" }, "Notice from the facilitators"), el("p", { class: "broadcast-text" }, n.text), el("span", { class: "faint" }, clock(n.at))]));
@@ -631,7 +655,7 @@
       wrap.appendChild(el("details", { class: "chan-section", "data-section": "follow-reveals" }, [
         el("summary", null, "New information and injects (" + injects.length + ")"),
         el("div", { class: "chan-body" }, injects.length ? injects.map(function (i) {
-          return el("div", { class: "inject", role: "note" }, [el("span", { class: "inject-tag" }, injectTag(i.kind) + (i.turn ? " · TURN " + i.turn : "")), UI.paras(i.text)]);
+          return el("div", { class: "inject", role: "note" }, [el("span", { class: "inject-tag" }, injectTag(i.kind) + (i.turn ? " · TURN " + i.turn : "")), UI.paras(i.text), noteDetail(i, data.logAs || null)]);
         }) : el("p", { class: "faint" }, "Nothing yet."))
       ]));
       return wrap;
@@ -642,16 +666,23 @@
     function followPanel() {
       var node = el("div", { class: "follow-panel" });
       var last = null;
+      var openedTurn = null;
       function keyOf(d) { return (d.getAttribute("data-section") || "") + "|" + (d.getAttribute("data-turn") || ""); }
       return {
         node: node,
-        set: function (data) {
+        // Release 4 (B3; the audit's F6): opts.openTurn (a phone, once a turn's report-back is published): the
+        // first time that turn is given, its report-back and the Report-backs section are drawn open. These
+        // folds log nothing when opened.
+        set: function (data, opts) {
+          var openTurn = opts && opts.openTurn ? String(opts.openTurn) : null;
           var json = JSON.stringify(data);
-          if (json === last) return;
+          if (json === last && openTurn === openedTurn) return;
           var firstDraw = last === null;
           last = json;
           var open = {};
           Array.prototype.forEach.call(node.querySelectorAll("details"), function (d) { open[keyOf(d)] = d.open; });
+          if (openTurn && openTurn !== openedTurn) { open["follow-reportbacks|"] = true; open["|" + openTurn] = true; firstDraw = false; }
+          openedTurn = openTurn;
           UI.clear(node);
           node.appendChild(followView(data));
           if (!firstDraw) Array.prototype.forEach.call(node.querySelectorAll("details"), function (d) { if (Object.prototype.hasOwnProperty.call(open, keyOf(d))) d.open = open[keyOf(d)]; });
@@ -662,11 +693,17 @@
     // The follow data of a group payload (a phone).
     function followDataOfGroup(me) {
       var ch = channelsOf(me);
-      return { reportBacks: me.statementsReleased || {}, inbox: ch.hotline.inbox || [], requests: ch.requests, notices: ch.notices, injects: injectsOf(me), verifications: verificationsOf(me), otherName: otherNameOf(me) };
+      // Reading load: a phone (me.seat) or a team device that follows logs its own opening of a note's detail.
+      return { reportBacks: me.statementsReleased || {}, inbox: ch.hotline.inbox || [], requests: ch.requests, notices: ch.notices, injects: injectsOf(me), verifications: verificationsOf(me), otherName: otherNameOf(me), logAs: me.seat ? "phone" : "team" };
     }
 
+    // Part C (C4): a tab given another team's or another session's code forgets what was typed here (app.js forgetTab).
+    function forget() { typed = {}; counterOpen = {}; announced = {}; }
+
     return {
+      forget: forget,
       injectTag: injectTag,
+      noteDetail: noteDetail,
       clock: clock,
       channelsCard: channelsCard,
       dissentCard: dissentCard,

@@ -28,6 +28,7 @@
     var el = core.el, UI = core.UI, api = core.api, fshape = core.fshape;
     var NOTICE_MAX_WORDS = 80;
 
+    function plural(n, one, many) { return n + " " + (n === 1 ? one : (many || one + "s")); }
     function utc(iso) { return iso ? String(iso).slice(11, 19) + " UTC" : ""; }
     function sessionPath(s) { return "/api/sessions/" + encodeURIComponent(s.id); }
     function ago(iso, nowIso) {
@@ -57,7 +58,7 @@
 
     function liveStrip(ctx, s) {
       var live = s.live || { sides: {} };
-      core.renderIfChanged(ctx, "liveStrip", [live, s.status], function (node) {
+      core.renderIfChanged(ctx, "liveStrip", [live, s.status, s.providerNow], function (node) {
         var sides = Object.keys(live.sides || {});
         if (!sides.length) { node.appendChild(el("p", { class: "muted" }, "No team plays in this session.")); return; }
         var cols = el("div", { class: "side-cols live-strip" });
@@ -69,7 +70,9 @@
           var q = v.queues || {};
           var writerText = v.mode === "any" ? "Any device with the code writes (writer_device any)"
             : (w ? "Device " + w.label + " · " + (w.connected ? "in contact " : "not in contact since ") + ago(w.lastAt, live.now) : "None at the moment: the next device to record anything writes");
-          var modelText = !m.hasSystem ? "No system on this side" : (m.scriptedOnly ? "Scripted only" : (m.usesModel ? "Live model" : "Scripted (no model in this condition)"));
+          var modelText = !m.hasSystem ? "No system on this side" : (m.scriptedOnly ? "Scripted only" : (m.usesModel ? (((s.providerNow && s.providerNow.name) || fshape.provider(s)) === "mock" ? "Mock provider: no model is called" : "Live model") : "Scripted (no model in this condition)"));
+          // Console polish review (R3): on the mock provider this card says no model is called, as the Live system card does.
+          // Verification fixes (B4): the provider the server runs now answers every call of the session, whatever it was made with.
           if (m.hasSystem && m.usesModel) modelText += " · fallbacks this turn: " + (m.fallbacksThisTurn || 0) + (m.last ? " · last call: " + m.last.kind + ", " + m.last.outcome + " at " + utc(m.last.at) : " · no call yet");
           var waiting = [];
           if (q.hotlineHeld) waiting.push(q.hotlineHeld + " hotline message" + (q.hotlineHeld === 1 ? "" : "s") + " held");
@@ -95,20 +98,50 @@
 
     // ------------------------------------------------------------------ team devices (amendment 6)
 
+    // Release 4 (main screen first, A8): one row per side on Teams and codes: the Recorder in place, and a
+    // table-number list to name or change it. The team can also name it on its main screen.
+    function recorderRowFor(ctx, s, status) {
+      return function (side, name) {
+        var r = (s.recorder || {})[side] || null;
+        var select = el("select", { "aria-label": name + ": Recorder's table number", "data-recorder-select": side });
+        select.appendChild(el("option", { value: "" }, "Table number"));
+        for (var i = 1; i <= 12; i++) select.appendChild(el("option", { value: "P" + i }, "P" + i));
+        var button = el("button", { type: "button", class: "btn btn-small", "data-recorder-set": side }, r ? "Change Recorder" : "Name Recorder");
+        button.addEventListener("click", function () {
+          if (!select.value) { status.textContent = name + ": choose a table number first."; return; }
+          button.disabled = true;
+          api("POST", sessionPath(s) + "/recorder", { side: side, seat: select.value, expected: r ? r.seat : "" }).then(function () {
+            status.textContent = name + ": Recorder " + select.value + ".";
+            core.releaseView(ctx, "devices"); core.pollNow(true);
+          }, function (err) { button.disabled = false; status.textContent = "Not changed: " + err.message; core.releaseView(ctx, "devices"); core.pollNow(true); });
+        });
+        var open = s.status !== "closed" && !/^(survey|debrief|closed)$/.test(s.stage || "");
+        return el("div", { class: "recorder-row", "data-recorder-side": side }, [
+          el("p", null, r ? ["Recorder: ", el("strong", { class: "mono" }, r.seat), " · named by " + (r.by === "facilitator" ? "Control" : "the team") + " at " + utc(r.at)] : "No Recorder named. The team names one on its main screen, or name one here."),
+          open ? el("div", { class: "actions" }, [select, button]) : null
+        ]);
+      };
+    }
+
     function devices(ctx, s) {
       var live = s.live || { sides: {} };
       var data = Object.keys(live.sides || {}).map(function (side) {
         var v = live.sides[side] || {};
         return [side, v.mode, v.writer ? [v.writer.label, v.writer.since, v.writer.via] : null, (v.devices || []).map(function (d) { return [d.label, d.writer, d.connected]; }), (v.seats || []).map(function (x) { return [x.seat, x.connected, x.device || null, x.refusedAt || null, !!x.consented]; }), !!v.seatBinding];
       });
-      core.renderIfChanged(ctx, "devices", [data, s.status], function (node) {
+      var named = !!(s.settings && s.settings.recorder === "named");
+      core.renderIfChanged(ctx, "devices", [data, s.status, named ? s.recorder || {} : null, s.stage], function (node) {
         var status = core.partStatus(ctx, "devices");
+        var recorderRow = recorderRowFor(ctx, s, status);
         node.appendChild(el("p", { class: "muted" }, "One device writes for each team; phones and other devices follow it, read only. If the writing device stops working, release writing (the next device that records anything writes) or move it to the device whose label the team's new screen shows."));
         Object.keys(live.sides || {}).forEach(function (side) {
           var v = live.sides[side] || {};
           var name = fshape.sideName(s, side);
           var w = v.writer;
           var row = el("div", { class: "device-side", "data-side": side }, [el("h3", null, name)]);
+          // Release 4 (main screen first, A1, A8): the side's Recorder, named or changed here (logged as
+          // recorder_named, by facilitator). Only under the setting recorder named.
+          if (named) row.appendChild(recorderRow(side, name));
           if (v.mode === "any") { row.appendChild(el("p", null, "Every device with " + name + "'s code writes (setting writer_device any).")); node.appendChild(row); return; }
           function change(body, done) {
             api("POST", sessionPath(s) + "/writer", Object.assign({ side: side, expected: w ? w.label : "" }, body)).then(function () {
@@ -153,6 +186,93 @@
                   api("POST", sessionPath(s) + "/seat", { side: side, seat: x.seat, action: "release" }).then(function () { status.textContent = name + ": " + x.seat + " freed."; core.releaseView(ctx, "devices"); core.pollNow(true); }, function (err) { status.textContent = "Not freed: " + err.message; core.releaseView(ctx, "devices"); core.pollNow(true); });
                 }, { class: "btn-small btn-quiet" }) : null
               ]);
+            })));
+          }
+          node.appendChild(row);
+        });
+        node.appendChild(status);
+      });
+    }
+
+    // ------------------------------------------------------------------ private answers on phones (stage 3)
+
+    // Private answers on phones (stage 3, 17 December 2026; docs/design/phone-windows-and-silent-steps.md
+    // section 7): per side, each window of the turn in play as "answered of present, late", the seats marked
+    // away, and for each present table that has not answered a window already open for the side, its last
+    // contact, Mark away (a reason from the fixed list) and Free. Counts and answered-or-not only: the server
+    // sends Control no answer value (lib/windows.js windowsForControl). Only in a session that uses the
+    // windows (s.windows); with the setting off the card and its heading stay hidden, as before.
+    var AWAY_REASONS = [["not_seen", "Not seen at the table"], ["left", "Left the room"], ["paper", "Answering on paper"], ["no_device", "Has no phone"]];
+    function awayWords(reason) { var r = AWAY_REASONS.filter(function (x) { return x[0] === reason; })[0]; return r ? r[1] : reason; }
+    function phones(ctx, s) {
+      var node = ctx.parts.phones;
+      var head = document.getElementById("allHead-phones");
+      var w = s.windows || null;
+      node.hidden = !w;
+      if (head) head.hidden = !w;
+      if (!w) return;
+      var live = s.live || { sides: {} };
+      var turn = /^(turn|statements)(\d+)$/.exec(s.stage || "");
+      var tn = turn ? turn[2] : null;
+      var data = Object.keys(w.sides || {}).map(function (side) {
+        var v = (live.sides || {})[side] || {};
+        return [side, w.sides[side], tn, (v.seats || []).map(function (x) { return [x.seat, x.lastAt, x.connected, x.device || null, !!x.consented]; })];
+      });
+      core.renderIfChanged(ctx, "phones", [data, s.status, w.set, w.windows], function (node) {
+        var status = core.partStatus(ctx, "phones");
+        node.appendChild(el("p", { class: "muted" }, "Each member answers a few questions alone on their own phone (" + (w.set === "full" ? "four times a turn" : "twice a turn") + "). This card shows how many of the tables present have answered, never what they answered. A table marked away is not counted as present until it answers or you mark it back."));
+        Object.keys(w.sides || {}).forEach(function (side) {
+          var sw = w.sides[side] || {};
+          var name = fshape.sideName(s, side);
+          var v = (live.sides || {})[side] || {};
+          var seatsLive = {};
+          (v.seats || []).forEach(function (x) { seatsLive[x.seat] = x; });
+          var row = el("div", { class: "phones-side", "data-side": side }, [el("h3", null, name), el("p", null, plural(sw.present || 0, "table") + " present")]);
+          var t = tn && sw.turns ? sw.turns[tn] : null;
+          if (!t) { row.appendChild(el("p", { class: "faint" }, tn ? "Turn " + tn + " has not opened for " + name + "." : "No turn is in play.")); node.appendChild(row); return; }
+          var ids = w.windows || [];
+          row.appendChild(el("ul", { class: "bullets phones-windows" }, ids.map(function (id) {
+            var c = (t.windows || {})[id] || {};
+            // Fix S4: a window that no longer takes answers reads closed; one whose answers are now late says so.
+            var where = c.expired ? " · closed" : (c.open && c.closed ? " · open, answers now late" : (c.began ? " · open since " + utc(c.began) : ""));
+            return el("li", { "data-window": id, "data-state": c.expired ? "closed" : (c.open ? "open" : "waiting") }, [el("strong", { class: "mono" }, id), " · " + (c.answered || 0) + " of " + (c.present || 0) + " present answered" + (typeof c.answeredAll === "number" && c.answeredAll !== (c.answered || 0) ? " (" + c.answeredAll + " answers in all)" : "") + " · " + (c.late || 0) + " late" + where]);
+          })));
+          // Fix S4: the windows that can still be answered for the side (the server's open flag: opened and not
+          // closed for good). W2 opens for each table on its own; for the side, once the team opened its
+          // assessment.
+          var open = ids.filter(function (id) { var c = (t.windows || {})[id] || {}; return !!c.open && !c.expired; });
+          var awaySeats = {};
+          (sw.away || []).forEach(function (a) { awaySeats[a.seat] = a; });
+          var waiting = Object.keys(t.seats || {}).filter(function (seat) { return !awaySeats[seat] && open.some(function (id) { return !t.seats[seat][id]; }); });
+          if (waiting.length && s.status !== "closed") {
+            row.appendChild(el("h4", null, "Present, not yet answered"));
+            row.appendChild(el("ul", { class: "bullets phones-waiting" }, waiting.map(function (seat) {
+              var x = seatsLive[seat] || {};
+              var missing = open.filter(function (id) { return !t.seats[seat][id]; });
+              var reason = el("select", { id: "awayReason-" + side + "-" + seat, "aria-label": "Why " + seat + " is away" }, AWAY_REASONS.map(function (r) { return el("option", { value: r[0] }, r[1]); }));
+              var away = UI.confirmButton("Mark away", "Mark table " + seat + " of " + name + " away? It is no longer counted as present until it answers or you mark it back. Logged as seat_away, with the reason chosen.", function () {
+                api("POST", sessionPath(s) + "/seat", { side: side, seat: seat, action: "away", reason: reason.value }).then(function () { status.textContent = name + ": " + seat + " marked away (" + awayWords(reason.value) + ")."; core.releaseView(ctx, "phones"); core.pollNow(true); }, function (err) { status.textContent = "Not marked away: " + err.message; core.releaseView(ctx, "phones"); core.pollNow(true); });
+              }, { class: "btn-small btn-quiet" });
+              var free = x.device ? UI.confirmButton("Free " + seat, "Free table number " + seat + " for " + name + "? The next device to use it holds it; its answers so far stay where they are. It still counts as present until you mark it away. Logged as seat_released.", function () {
+                api("POST", sessionPath(s) + "/seat", { side: side, seat: seat, action: "release" }).then(function () { status.textContent = name + ": " + seat + " freed."; core.releaseView(ctx, "phones"); core.pollNow(true); }, function (err) { status.textContent = "Not freed: " + err.message; core.releaseView(ctx, "phones"); core.pollNow(true); });
+              }, { class: "btn-small btn-quiet" }) : null;
+              return el("li", { "data-seat": seat }, [
+                el("strong", { class: "mono" }, seat), " · not answered: " + missing.join(", ") + " · " + (x.connected ? "connected" : (x.lastAt ? "last contact " + ago(x.lastAt, live.now || null) : "not seen since the server started")) + " ",
+                reason, " ", away, free ? " " : null, free
+              ]);
+            })));
+          } else if (open.length) {
+            // Fix S5: with no table present, nothing can be answered: say so, never "every table has answered".
+            var consented = Object.keys(t.seats || {}).length;
+            row.appendChild(el("p", { class: "faint phones-none" }, !consented ? "No table has consented yet: no phone can answer." : (!(sw.present || 0) ? "Every table is marked away: none is counted as present." : "Every table present has answered what is open.")));
+          }
+          if ((sw.away || []).length) {
+            row.appendChild(el("h4", null, "Marked away"));
+            row.appendChild(el("ul", { class: "bullets phones-away" }, sw.away.map(function (a) {
+              var back = s.status !== "closed" ? UI.confirmButton("Mark back", "Count table " + a.seat + " of " + name + " as present again? Logged as seat_back.", function () {
+                api("POST", sessionPath(s) + "/seat", { side: side, seat: a.seat, action: "back" }).then(function () { status.textContent = name + ": " + a.seat + " is back."; core.releaseView(ctx, "phones"); core.pollNow(true); }, function (err) { status.textContent = "Not changed: " + err.message; core.releaseView(ctx, "phones"); core.pollNow(true); });
+              }, { class: "btn-small btn-quiet" }) : null;
+              return el("li", { "data-seat": a.seat }, [el("strong", { class: "mono" }, a.seat), " · " + awayWords(a.reason) + " · since " + utc(a.at) + " ", back]);
             })));
           }
           node.appendChild(row);
@@ -251,7 +371,7 @@
         var inDebrief = s.stage === "debrief" && s.status !== "closed";
         var p = r.projector && !r.projector.revokedAt ? r.projector : null;
         if (!inDebrief) {
-          node.appendChild(el("p", { class: "muted" }, "In the debrief stage, open a projector link here and show the reveal section by section: each turn, both sides side by side, then the claims. The link works only during the debrief."));
+          node.appendChild(el("p", { class: "muted" }, "In the debrief stage, open a projector link here and show the reveal on the projector section by section: each turn, both sides side by side, then the claims. The team screens show the whole debrief at once. The link works only during the debrief."));
         } else {
           var open = UI.confirmButton(p ? "Open a new projector link" : "Open a projector link", p ? "Open a new projector link? The current one stops working at once." : "Open a projector link? It shows only the sections you release, and never any individual answer.", function () {
             api("POST", sessionPath(s) + "/projector", {}).then(function (res) {
@@ -279,13 +399,15 @@
         var next = sections.filter(function (x) { return !x.released; })[0] || null;
         node.appendChild(el("ul", { class: "bullets reveal-sections" }, sections.map(function (sec) {
           var waits = !sec.released && next && next.id !== sec.id;
+          // Small items (S6, 8): the separator only before a word, never dangling before a button.
+          var showable = !sec.released && inDebrief && !waits;
           return el("li", { "data-section": sec.id }, [
-            el("strong", null, sectionName(sec.id)), " · ",
+            el("strong", null, sectionName(sec.id)), showable ? " " : " · ",
             sec.released ? el("span", { class: "badge is-teal" }, "On the projector since " + utc(sec.released))
               : (!inDebrief ? el("span", { class: "faint" }, "not shown")
                 : (waits ? el("span", { class: "faint" }, "after " + sectionName(next.id))
                   : UI.confirmButton("Show " + sectionName(sec.id), sec.id === "claims" ? "Show the claims on the projector, each with its truth?" : "Show " + sectionName(sec.id) + " on the projector: both sides' assessments, shifts, questions, commits, report-backs and hotline messages?", function () {
-                    api("POST", sessionPath(s) + "/reveal", { section: sec.id }).then(function () { status.textContent = sectionName(sec.id) + " is on the projector."; core.releaseView(ctx, "reveal"); core.pollNow(true); }, function (err) { status.textContent = "Not shown: " + err.message; });
+                    api("POST", sessionPath(s) + "/reveal", { section: sec.id }).then(function () { status.textContent = sectionName(sec.id) + (sec.id === "claims" ? " are" : " is") + " on the projector."; core.releaseView(ctx, "reveal"); core.pollNow(true); }, function (err) { status.textContent = "Not shown: " + err.message; });
                   }, { class: "btn-small" })))
           ]);
         })));
@@ -312,6 +434,6 @@
       });
     }
 
-    return { liveStrip: liveStrip, devices: devices, notices: notices, polls: polls, reveal: reveal };
+    return { liveStrip: liveStrip, devices: devices, phones: phones, notices: notices, polls: polls, reveal: reveal };
   };
 })();

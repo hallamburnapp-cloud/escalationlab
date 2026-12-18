@@ -60,6 +60,61 @@
     return node;
   }
 
+  // Reading load (16 December 2026): essentials and detail. A brief, a card, an evidence item and a
+  // note may keep part of their text behind a fold; the server sends the first part as it always did
+  // and the rest as `detail`.
+  //
+  // detailLines: what one heading shows behind its fold. `essentials` are the heading's lines on the
+  // first screen; in `detail` a string is a further line, and { of, text } continues the essential
+  // line at position `of` (from 1), which the fold then shows in full (the sentence the team has read,
+  // followed by what continues it), so nothing behind the fold reads out of context.
+  function detailLines(essentials, detail) {
+    var first = Array.isArray(essentials) ? essentials : (essentials === null || essentials === undefined || essentials === "" ? [] : [essentials]);
+    var more = Array.isArray(detail) ? detail : (detail === null || detail === undefined ? [] : [detail]);
+    var continued = {};
+    var further = [];
+    more.forEach(function (d) {
+      if (d && typeof d === "object" && typeof d.of === "number") {
+        var text = String(d.text === null || d.text === undefined ? "" : d.text).trim();
+        if (!text) return;
+        if (first[d.of - 1] !== undefined) (continued[d.of - 1] = continued[d.of - 1] || []).push(text);
+        else further.push(text);
+      } else {
+        var line = String(d === null || d === undefined ? "" : d).trim();
+        if (line) further.push(line);
+      }
+    });
+    var out = [];
+    first.forEach(function (line, i) { if (continued[i]) out.push(String(line).trim() + " " + continued[i].join(" ")); });
+    return out.concat(further);
+  }
+
+  // fold: a part of a screen that is closed until it is opened ("More detail", an evidence item's
+  // "Full text"). It stays as the reader left it when the screen is drawn again (by opts.key, in this
+  // page's memory only), and calls opts.onOpen each time it is opened, so the opening can be logged.
+  var foldOpen = {};
+  function fold(label, body, opts) {
+    opts = opts || {};
+    var d = el("details", { class: "more-detail" + (opts.className ? " " + opts.className : "") }, [el("summary", null, label), el("div", { class: "details-body" }, body)]);
+    Object.keys(opts.attrs || {}).forEach(function (k) { d.setAttribute(k, opts.attrs[k]); });
+    // A fold drawn open (as the reader left it, or opts.open) is not an opening: its toggle event is
+    // skipped, so only a reader's own press is logged.
+    if (opts.open || (opts.key && foldOpen[opts.key])) { d._quiet = true; d.open = true; }
+    d.addEventListener("toggle", function () {
+      if (d._quiet) { d._quiet = false; if (d.open) return; }
+      if (opts.key) foldOpen[opts.key] = d.open;
+      if (d.open && opts.onOpen) opts.onOpen();
+    });
+    return d;
+  }
+
+  // Every fold inside a node drawn open, without counting as an opening (the printed pack: paper has
+  // no folds, so it carries the essentials and the detail in full).
+  function openFolds(node) {
+    Array.prototype.forEach.call(node.querySelectorAll("details.more-detail"), function (d) { if (!d.open) { d._quiet = true; d.open = true; } });
+    return node;
+  }
+
   // A labelled key/value block for read-only records.
   function recordRow(key, value) {
     var empty = value === null || value === undefined || value === "" || (Array.isArray(value) && value.length === 0);
@@ -100,7 +155,7 @@
     if (q.messages.indexOf(text) < 0) q.messages.push(/[.!?]$/.test(text) ? text : text + ".");
   }
 
-  // A button that asks for a short confirmation inline before calling onConfirm.
+  // A button that asks for a short confirmation inline before calling onConfirm (Escape cancels it).
   // confirmButton("Advance", "Advance to Turn 1?", fn, { class: "btn-primary" })
   // opts.extra: a function returning a node shown with the question (for example an optional
   // reason field); it is called each time the question opens, and its node is gone on Cancel.
@@ -110,12 +165,28 @@
     var button = el("button", { type: "button", class: "btn " + (opts.class || "") }, label);
     if (opts.disabled) button.disabled = true;
     function reset() { clear(wrap); wrap.appendChild(button); }
+    // Console polish (D3): Escape closes an open confirmation as Cancel does and gives the focus back to
+    // the button that opened it. It never confirms.
+    // A caller that opened the question from elsewhere (the console's next action) sets wrap.returnFocusTo.
+    function cancel(refocus) {
+      var back = wrap.returnFocusTo && wrap.returnFocusTo.isConnected ? wrap.returnFocusTo : button;
+      wrap.returnFocusTo = null;
+      reset();
+      if (refocus && back.isConnected) back.focus();
+      if (opts.onCancel) opts.onCancel();
+    }
+    wrap.addEventListener("keydown", function (e) {
+      if ((e.key === "Escape" || e.key === "Esc") && wrap.querySelector(".confirm-text")) { e.preventDefault(); e.stopPropagation(); cancel(true); }
+    });
     button.addEventListener("click", function () {
+      // Release 4 (review S4): a caller may refuse to open the question (opts.before returns false), so a
+      // form that is not ready says so at the first press, before any "cannot be changed" question.
+      if (opts.before && opts.before() === false) return;
       clear(wrap);
       var yes = el("button", { type: "button", class: "btn btn-primary btn-small" }, opts.yesLabel || "Confirm");
       var no = el("button", { type: "button", class: "btn btn-quiet btn-small" }, "Cancel");
-      yes.addEventListener("click", function () { reset(); onConfirm(); });
-      no.addEventListener("click", function () { reset(); if (opts.onCancel) opts.onCancel(); });
+      yes.addEventListener("click", function () { wrap.returnFocusTo = null; reset(); onConfirm(); });
+      no.addEventListener("click", function () { cancel(false); });
       append(wrap, [el("span", { class: "confirm-text" }, question), opts.extra ? opts.extra() : null, yes, no]);
       yes.focus();
     });
@@ -140,6 +211,18 @@
     if (opts.after) wrap.appendChild(opts.after);
     return wrap;
   }
+
+  // Small items (S3): a number of the session's minutes, and what it is on the clock where the session has a
+  // time scale (a rehearsal): "26 minutes (13 on the clock at time scale 0.5)". At time scale 1, or with no
+  // scale, the words are as they always were ("26 minutes"; review SR-5: "1 minutes" too, as before, since
+  // the screens wrote n + " minutes"; only a line with a time scale, which is new, says "1 minute").
+  function scaledNumber(x) { return String(Math.round(x * 100) / 100); }
+  function onClock(n, scale) {
+    scale = Number(scale);
+    if (!scale || scale === 1 || !isFinite(Number(n))) return "";
+    return " (" + scaledNumber(Number(n) * scale) + " on the clock at time scale " + scale + ")";
+  }
+  function minutesText(n, scale) { var c = onClock(n, scale); return n + (c && Number(n) === 1 ? " minute" : " minutes") + c; }
 
   // Format seconds as m:ss.
   function mmss(seconds) {
@@ -178,6 +261,10 @@
         node.className = "topbar-item topbar-timer mono";
         node.hidden = true;
         if (labelNode) labelNode.hidden = true;
+        // Small items (17 December 2026, S7a): the screen-reader line goes with the clock, so a page with
+        // no clock (a report-back, the closed screen) never keeps "1 minute remaining." for a reader to meet.
+        if (liveNode && liveNode.textContent) liveNode.textContent = "";
+        lastMinuteAnnounced = null;
         return;
       }
       node.hidden = false;
@@ -587,8 +674,9 @@
 
   window.UI = {
     el: el, append: append, clear: clear, paras: paras, list: list, recordRow: recordRow,
+    detailLines: detailLines, fold: fold, openFolds: openFolds,
     wordCount: wordCount, announce: announce, confirmButton: confirmButton,
-    field: field, mmss: mmss, createTimer: createTimer,
+    field: field, mmss: mmss, onClock: onClock, minutesText: minutesText, createTimer: createTimer,
     qrMatrix: qrMatrix, qrSvg: qrSvg, qrBlock: qrBlock
   };
 })();
